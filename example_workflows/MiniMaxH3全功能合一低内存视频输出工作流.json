@@ -244,7 +244,7 @@
         "continue_audio_latent": "match",
         "ref_image_size": "match"
       },
-      "title": "MiniMax H3 有限分段采样(低内存版本)"
+      "title": "MiniMax H3 Low-Memory Segment Video Sampler"
     },
     {
       "id": 9,

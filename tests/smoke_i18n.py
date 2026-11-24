@@ -18,6 +18,8 @@ EXPECTED_NODES = {
     "MiniMaxH3FiniteLoopPrepare", "MiniMaxH3FiniteLoopAccumulate",
     "MiniMaxH3FiniteLoopOutput",
     "MiniMaxH3PresetLoader", "MiniMaxH3PresetExporter",
+    "MiniMaxH3FiniteSegmentVideoSampler", "MiniMaxH3SegmentVideoInitialize",
+    "MiniMaxH3SegmentVideoArchive", "MiniMaxH3SegmentVideoOutput",
 }
 
 
@@ -45,6 +47,7 @@ def main() -> None:
         "minimax_h3_finite_segments.py", "experimental_latent_guide.py",
         "drift_control_av.py",
         "preset_nodes.py",
+        "segment_video_sampler.py",
         "js/minimax_h3_timeline_director.js",
     ):
         source = (ROOT / relative).read_text(encoding="utf-8")
