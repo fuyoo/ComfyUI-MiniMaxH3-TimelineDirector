@@ -99,10 +99,7 @@ def _portable_timeline(plan: dict[str, Any]) -> dict[str, Any]:
                 normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
                 if (
                     "lora" in normalized
-                    or normalized in {
-                        "secondpass", "secondpassmodel", "secondpasshighsteps",
-                        "modelname", "checkpoint", "checkpointname",
-                    }
+                    or normalized in {"secondpassmodel", "modelname", "checkpoint", "checkpointname"}
                     or normalized in {"pluginversion", "comfyversion", "comfyuiversion"}
                 ):
                     continue
@@ -201,8 +198,9 @@ def _preset_payload(name: str) -> dict[str, Any]:
     directory, data = _read_preset(name)
     canvas = data["canvas"]
     timeline = _materialize_media(directory, data)
-    for retired in ("secondPass", "secondPassModel", "secondPassHighSteps"):
-        timeline.pop(retired, None)
+    # The upscaler filename is machine specific: every install keeps its own
+    # default so an imported preset still resolves to a checkpoint that exists.
+    timeline.pop("secondPassModel", None)
     return {
         "type": "MINIMAX_H3_TIMELINE_PRESET",
         "name": directory.name,

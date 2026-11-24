@@ -24,6 +24,12 @@ from .drift_control_av import (
     drift_control_step_count,
     install_drift_control_av_model,
 )
+from .latent_upscaler import (
+    DEFAULT_PRECISION,
+    checkpoint_is_h3_compatible,
+    learned_lift_video,
+    list_upscaler_models,
+)
 from .minimax_h3_timeline_director import (
     TimelinePlan,
     _require_timeline_plan,
@@ -303,6 +309,18 @@ def _finite_plan_for_segment(finite: dict, segment_number: int):
     return _plan_for_segment(finite["source_plan"], segment_number)
 
 
+def _two_stage_fields(timeline) -> dict:
+    """Copy the planner's two-stage payload into the finite plan."""
+
+    timeline = timeline if isinstance(timeline, dict) else {}
+    return {
+        "second_pass": bool(timeline.get("secondPass")),
+        "second_pass_model": str(timeline.get("secondPassModel") or ""),
+        "second_pass_high_steps": timeline.get("secondPassHighSteps"),
+        "second_pass_tier": timeline.get("secondPassTier"),
+    }
+
+
 def _prepare_finite_plan(
     plan,
     segment_prompts: str,
@@ -340,6 +358,7 @@ def _prepare_finite_plan(
         "segment_count": count,
         "requested_overlap_frames": int(overlap_frames),
         "overlap_frames": actual_overlap,
+        **_two_stage_fields(source["timeline"]),
     }
 
 
@@ -372,6 +391,7 @@ def _prepare_timeline_segments(source):
             "prompts": [global_prompt], "overlap_frames": 0,
             "segment_overlaps": [0], "segment_lengths": [length],
             "target_output_frames": length,
+            **_two_stage_fields(source["timeline"]),
         }
 
     if config.get("mode") != "timeline" or not 1 <= count <= 64:
@@ -424,6 +444,91 @@ def _prepare_timeline_segments(source):
         "segment_count": len(plans), "segment_plans": plans, "prompts": prompts,
         "overlap_frames": 0, "segment_overlaps": overlaps,
         "segment_lengths": lengths, "target_output_frames": previous_end,
+        **_two_stage_fields(source["timeline"]),
+    }
+
+
+def _fixed_audio_latent_node(
+    graph, suffix: str, segment_plan, target_latent, locked_audio, audio_vae, audio_latent=None,
+):
+    """Insert the locked/silent audio stream into a target AV latent."""
+
+    if audio_latent is None:
+        source_audio = graph.node(
+            "MiniMaxH3LockedAudioSlice" if locked_audio is not None else "MiniMaxH3SilentAudioSlice",
+            id=(f"locked_audio_slice{suffix}" if locked_audio is not None else f"silent_audio_slice{suffix}"),
+            plan=segment_plan,
+        )
+        audio_latent = graph.node(
+            "VAEEncodeAudio", id=f"fixed_audio_encode{suffix}",
+            audio=source_audio.out(0), vae=audio_vae,
+        ).out(0)
+    locked = graph.node(
+        "MiniMaxH3LockAudioLatent", id=f"fixed_audio_latent{suffix}",
+        target_latent=target_latent, audio_latent=audio_latent,
+    ).out(0)
+    return locked, audio_latent
+
+
+def _two_stage_settings(
+    step_count: int, requested_model: str = "", requested_high_steps=None,
+    requested_tier=1,
+) -> dict:
+    """Resolve the low-resolution + latent-lift + refinement settings.
+
+    Two-stage sampling here is intentionally plain: the low-resolution pass runs
+    the full sigma schedule, the checkpoint lifts the resulting clean video latent
+    in latent space, and a short second pass re-samples at full resolution. No
+    progressive-resolution weighting schedule is involved.
+    """
+
+    if step_count < 2:
+        raise ValueError("Two-stage sampling requires at least two sampling steps")
+    if requested_high_steps is None:
+        # Old saved workflows have no field here. Four refinement steps out of a
+        # common eight-step schedule keeps the usual 50% refinement strength.
+        high_steps = max(1, min(4, step_count - 1))
+    else:
+        try:
+            high_steps = int(requested_high_steps)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"High-resolution sampling steps must be an integer; got {requested_high_steps!r}"
+            ) from error
+        if high_steps < 1 or high_steps >= step_count:
+            raise ValueError(
+                "High-resolution sampling steps must be at least 1 and lower than "
+                f"the Basic Scheduler step count ({step_count}); got {high_steps}"
+            )
+    available = list_upscaler_models()
+    compatible = [name for name in available if checkpoint_is_h3_compatible(name)]
+    try:
+        tier = int(requested_tier if requested_tier is not None else 1)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"The sharpness tier must be an integer from 1 to 6; got {requested_tier!r}"
+        ) from error
+    if tier < 1 or tier > 6:
+        raise ValueError(f"The sharpness tier must be between 1 and 6; got {tier}")
+    if not compatible:
+        raise ValueError(
+            "Two-stage sampling requires a MiniMax H3 2D latent upscaler under "
+            "ComfyUI/models/latent_upscale_models "
+            "(minimax_h3_latent_upscaler_2d_conv_v1_*.safetensors)"
+        )
+    selected = str(requested_model or "").strip() or compatible[0]
+    if not checkpoint_is_h3_compatible(selected):
+        raise ValueError(
+            f"The selected two-stage latent upscaler is not a MiniMax H3 2D checkpoint: {selected}. "
+            f"Use {compatible[0]}; LTX and 3D upscalers cannot lift H3 video latents."
+        )
+    return {
+        "upscaler_model": selected,
+        "high_steps": high_steps,
+        "refine_denoise": high_steps / step_count,
+        "tier": tier,
+        "lowres_scale": 0.5,
+        "precision": DEFAULT_PRECISION,
     }
 
 
@@ -1182,6 +1287,87 @@ class MiniMaxH3FiniteLoopOutput(io.ComfyNode):
         return io.NodeOutput(last_latent, images, audio, status)
 
 
+class MiniMaxH3FiniteLowResPlan(io.ComfyNode):
+    """Internal helper that clones a segment plan at a lower generation size."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3FiniteLowResPlan",
+            display_name="MiniMax H3 Low-Resolution Segment Plan (Internal)",
+            category="MiniMax H3/Internal",
+            is_dev_only=True,
+            inputs=[
+                TimelinePlan.Input("plan", display_name="Segment Material Plan"),
+                io.Float.Input("scale", default=0.5, min=0.25, max=1.0, step=0.05),
+            ],
+            outputs=[TimelinePlan.Output(display_name="Low-Resolution Segment Plan")],
+        )
+
+    @classmethod
+    def execute(cls, plan, scale):
+        source = _require_timeline_plan(plan)
+        factor = float(scale)
+        if not 0.2 <= factor <= 1.0:
+            raise ValueError(f"The low-resolution scale must be within 0.2 and 1.0; got {factor}")
+        result = copy.deepcopy(source)
+        for key in ("width", "height"):
+            pixels = int(source.get(key) or 0)
+            if pixels < 1:
+                raise ValueError(f"The material plan has no valid {key}")
+            result[key] = max(32, int(round(pixels * factor / 32.0)) * 32)
+        return io.NodeOutput(result)
+
+
+class MiniMaxH3LatentLift(io.ComfyNode):
+    """Lift one H3 AV latent to another video grid with a learned upscaler."""
+
+    @classmethod
+    def define_schema(cls):
+        models = list_upscaler_models() or ["(place a 2D H3 upscaler in models/latent_upscale_models)"]
+        return io.Schema(
+            node_id="MiniMaxH3LatentLift",
+            display_name="MiniMax H3 Latent Lift",
+            category="MiniMax H3/Long Video",
+            description=(
+                "Upscale the video stream of a MiniMax H3 AV latent in latent space with a learned 2D "
+                "latent upscaler. The audio stream and the temporal length are unchanged."
+            ),
+            inputs=[
+                io.Latent.Input("latent"),
+                io.Latent.Input("target_latent", display_name="Target Size Reference"),
+                io.Combo.Input("upscaler", options=models),
+                io.Int.Input(
+                    "sharpness", default=1, min=1, max=6, step=1,
+                    tooltip="2D checkpoint sharpness tier: 1 is closest to the reference, 6 is sharpest.",
+                ),
+                io.Combo.Input("precision", options=["fp16", "bf16", "fp32"], default=DEFAULT_PRECISION),
+            ],
+            outputs=[io.Latent.Output(display_name="Lifted Latent")],
+        )
+
+    @classmethod
+    def execute(cls, latent, target_latent, upscaler, sharpness=1, precision=DEFAULT_PRECISION):
+        samples = latent.get("samples") if isinstance(latent, dict) else None
+        if samples is None or not getattr(samples, "is_nested", False):
+            raise ValueError("The latent lift requires a nested MiniMax H3 AV latent")
+        video, audio = samples.unbind()
+        reference = target_latent.get("samples") if isinstance(target_latent, dict) else None
+        if reference is None:
+            raise ValueError("The latent lift requires a target latent for its output size")
+        reference_video = reference.unbind()[0] if getattr(reference, "is_nested", False) else reference
+        out_hw = (int(reference_video.shape[-2]), int(reference_video.shape[-1]))
+        lifted = learned_lift_video(
+            video, out_hw, upscaler, tier=int(sharpness), precision=str(precision),
+        )
+        output = dict(latent)
+        # The incoming mask belongs to the low-resolution grid; the refinement
+        # pass rebuilds its own mask against the lifted latent.
+        output.pop("noise_mask", None)
+        output["samples"] = NestedTensor((lifted, audio))
+        return io.NodeOutput(output)
+
+
 class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
     """Expand a finite plan into a standard acyclic sampling graph."""
 
@@ -1224,6 +1410,7 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
         finite = _require_finite_plan(finite_plan)
         graph = GraphBuilder()
         previous_latent = None
+        previous_high_latent = None
         previous_images = None
         merged_images = None
         merged_audio = None
@@ -1238,6 +1425,12 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
             raise ValueError(
                 "Drift-Control AV requires a sigma schedule with at least one sampling step"
             )
+        two_stage = None
+        if finite.get("second_pass"):
+            two_stage = _two_stage_settings(
+                steps, finite.get("second_pass_model", ""),
+                finite.get("second_pass_high_steps"), finite.get("second_pass_tier"),
+            )
 
         for index, prompt in enumerate(finite["prompts"]):
             number = index + 1
@@ -1249,45 +1442,121 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                 plan=segment_plan,
                 prompt=prompt, ref_image_size=ref_image_size,
             )
-            continuation_inputs = {
-                "positive": encoder.out(0), "target_latent": encoder.out(1),
-                "iteration": index, "overlap_frames": overlap,
-                "continue_audio_latent": bool(continue_audio_latent) and not fixed_audio,
-                "model": model, "sigmas": sigmas,
-            }
-            if previous_latent is not None and overlap > 0:
-                continuation_inputs["previous_latent"] = previous_latent
-                if overlap == 1:
-                    continuation_inputs.update(previous_images=previous_images, vae=vae, audio_vae=audio_vae)
-            continuation = graph.node(
-                "MiniMaxH3FiniteLatentContinuation", id=f"continue_{number}",
-                **continuation_inputs,
-            )
-            sampling_latent = continuation.out(1)
-            if fixed_audio:
-                source_audio = graph.node(
-                    "MiniMaxH3LockedAudioSlice" if locked_audio is not None else "MiniMaxH3SilentAudioSlice",
-                    id=(f"locked_audio_slice_{number}" if locked_audio is not None else f"silent_audio_slice_{number}"),
-                    plan=segment_plan,
+            if two_stage is None:
+                continuation_inputs = {
+                    "positive": encoder.out(0), "target_latent": encoder.out(1),
+                    "iteration": index, "overlap_frames": overlap,
+                    "continue_audio_latent": bool(continue_audio_latent) and not fixed_audio,
+                    "model": model, "sigmas": sigmas,
+                }
+                if previous_latent is not None and overlap > 0:
+                    continuation_inputs["previous_latent"] = previous_latent
+                    if overlap == 1:
+                        continuation_inputs.update(previous_images=previous_images, vae=vae, audio_vae=audio_vae)
+                continuation = graph.node(
+                    "MiniMaxH3FiniteLatentContinuation", id=f"continue_{number}",
+                    **continuation_inputs,
                 )
-                encoded_audio = graph.node(
-                    "VAEEncodeAudio", id=f"fixed_audio_encode_{number}",
-                    audio=source_audio.out(0), vae=audio_vae,
+                sampling_latent = continuation.out(1)
+                if fixed_audio:
+                    sampling_latent, _ = _fixed_audio_latent_node(
+                        graph, f"_{number}", segment_plan, sampling_latent, locked_audio, audio_vae,
+                    )
+                noise = graph.node("RandomNoise", id=f"noise_{number}", noise_seed=int(seed))
+                guider = graph.node(
+                    "BasicGuider", id=f"guider_{number}", model=continuation.out(3),
+                    conditioning=continuation.out(0),
                 )
-                sampling_latent = graph.node(
-                    "MiniMaxH3LockAudioLatent", id=f"fixed_audio_latent_{number}",
-                    target_latent=sampling_latent, audio_latent=encoded_audio.out(0),
-                ).out(0)
-            noise = graph.node("RandomNoise", id=f"noise_{number}", noise_seed=int(seed))
-            guider = graph.node(
-                "BasicGuider", id=f"guider_{number}", model=continuation.out(3),
-                conditioning=continuation.out(0),
-            )
-            sampled = graph.node(
-                "SamplerCustomAdvanced", id=f"sample_{number}", noise=noise.out(0),
-                guider=guider.out(0), sampler=sampler, sigmas=sigmas,
-                latent_image=sampling_latent,
-            )
+                sampled = graph.node(
+                    "SamplerCustomAdvanced", id=f"sample_{number}", noise=noise.out(0),
+                    guider=guider.out(0), sampler=sampler, sigmas=sigmas,
+                    latent_image=sampling_latent,
+                )
+                sampled_low = None
+            else:
+                # Pass 1 runs the complete sigma schedule at the reduced size.
+                low_plan = graph.node(
+                    "MiniMaxH3FiniteLowResPlan", id=f"lowres_plan_{number}",
+                    plan=segment_plan, scale=two_stage["lowres_scale"],
+                )
+                low_encoder = graph.node(
+                    "MiniMaxH3TimelineEncoder", id=f"encode_low_{number}",
+                    clip=clip, vae=vae, audio_vae=audio_vae, plan=low_plan.out(0),
+                    prompt=prompt, ref_image_size=ref_image_size,
+                )
+                low_inputs = {
+                    "positive": low_encoder.out(0), "target_latent": low_encoder.out(1),
+                    "iteration": index, "overlap_frames": overlap,
+                    "continue_audio_latent": bool(continue_audio_latent) and not fixed_audio,
+                    "model": model, "sigmas": sigmas,
+                }
+                if previous_latent is not None and overlap > 0:
+                    low_inputs["previous_latent"] = previous_latent
+                    if overlap == 1:
+                        low_inputs.update(previous_images=previous_images, vae=vae, audio_vae=audio_vae)
+                low_continuation = graph.node(
+                    "MiniMaxH3FiniteLatentContinuation", id=f"continue_low_{number}",
+                    **low_inputs,
+                )
+                sampling_latent = low_continuation.out(1)
+                encoded_audio = None
+                if fixed_audio:
+                    sampling_latent, encoded_audio = _fixed_audio_latent_node(
+                        graph, f"_low_{number}", segment_plan, sampling_latent, locked_audio, audio_vae,
+                    )
+                low_noise = graph.node("RandomNoise", id=f"noise_low_{number}", noise_seed=int(seed))
+                low_guider = graph.node(
+                    "BasicGuider", id=f"guider_low_{number}", model=low_continuation.out(3),
+                    conditioning=low_continuation.out(0),
+                )
+                sampled_low = graph.node(
+                    "SamplerCustomAdvanced", id=f"sample_low_{number}", noise=low_noise.out(0),
+                    guider=low_guider.out(0), sampler=sampler, sigmas=sigmas,
+                    latent_image=sampling_latent,
+                )
+                # Pass 2 lifts the clean video latent in latent space, then
+                # re-samples a short full-resolution schedule on top of it.
+                lifted = graph.node(
+                    "MiniMaxH3LatentLift", id=f"lift_{number}", latent=sampled_low.out(0),
+                    target_latent=encoder.out(1), upscaler=two_stage["upscaler_model"],
+                    sharpness=two_stage["tier"], precision=two_stage["precision"],
+                )
+                refine_sigmas = graph.node(
+                    "BasicScheduler", id=f"refine_sigmas_{number}", model=model,
+                    scheduler="simple", steps=steps, denoise=two_stage["refine_denoise"],
+                )
+                high_inputs = {
+                    "positive": encoder.out(0), "target_latent": lifted.out(0),
+                    "iteration": index, "overlap_frames": overlap,
+                    "continue_audio_latent": bool(continue_audio_latent) and not fixed_audio,
+                    "model": model, "sigmas": refine_sigmas.out(0),
+                }
+                if previous_high_latent is not None and overlap > 0:
+                    high_inputs["previous_latent"] = previous_high_latent
+                    if overlap == 1:
+                        high_inputs.update(previous_images=previous_images, vae=vae, audio_vae=audio_vae)
+                high_continuation = graph.node(
+                    "MiniMaxH3FiniteLatentContinuation", id=f"continue_high_{number}",
+                    **high_inputs,
+                )
+                high_latent = high_continuation.out(1)
+                if fixed_audio and encoded_audio is not None:
+                    high_latent, _ = _fixed_audio_latent_node(
+                        graph, f"_high_{number}", segment_plan, high_latent, locked_audio,
+                        audio_vae, audio_latent=encoded_audio,
+                    )
+                high_noise = graph.node(
+                    "RandomNoise", id=f"noise_high_{number}", noise_seed=int(seed) + 1,
+                )
+                high_guider = graph.node(
+                    "BasicGuider", id=f"guider_high_{number}", model=high_continuation.out(3),
+                    conditioning=high_continuation.out(0),
+                )
+                sampled = graph.node(
+                    "SamplerCustomAdvanced", id=f"sample_{number}", noise=high_noise.out(0),
+                    guider=high_guider.out(0), sampler=sampler, sigmas=refine_sigmas.out(0),
+                    latent_image=high_latent,
+                )
             images = graph.node(
                 "VAEDecode", id=f"decode_video_{number}", samples=sampled.out(0), vae=vae,
             )
@@ -1319,7 +1588,8 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     audio1=previous_audio_for_join, audio2=current_audio, direction="after",
                 )
                 merged_images, merged_audio = current_images, audio_join.out(0)
-            previous_latent = sampled.out(0)
+            previous_latent = sampled_low.out(0) if two_stage is not None else sampled.out(0)
+            previous_high_latent = sampled.out(0) if two_stage is not None else None
             previous_images = images.out(0)
             last_sampled = sampled.out(0)
 
@@ -1383,6 +1653,14 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     " Video source audio is disabled, so every segment uses a "
                     "zero-denoise silent audio latent and final output is silent."
                 )
+        if two_stage is not None:
+            status += (
+                f" Two-stage sampling ran on every segment: the full schedule at "
+                f"{int(round(two_stage['lowres_scale'] * 100))}% resolution, a latent-space lift with "
+                f"{two_stage['upscaler_model']} (sharpness tier {two_stage['tier']}), then "
+                f"{two_stage['high_steps']} full-resolution refinement step(s) "
+                f"({two_stage['refine_denoise']:.0%} denoise)."
+            )
         if target_output_frames > 0:
             trim_tail_frames = int(finite.get("trim_tail_frames") or 0)
             status += (

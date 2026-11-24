@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 - Add local configuration-only and complete-media preset folders, a preset browser/loader node, an export node accepting either Material Plan or Segment Plan, and an editable preset-import input on Material Planner.
 - Persist an executed preset back into the Material Planner UI so imported materials, segment timing, prompts, and assignments remain editable after disconnecting the loader.
 - Add a native ComfyUI `Start Loop` / `End Loop` workflow path with public nodes for loop-state initialization, per-iteration segment selection, continuation preparation, overlap-aware accumulation, and final output resolution.
+- Add two-stage segment sampling built on a learned MiniMax H3 2D latent upscaler: a complete low-resolution pass, a latent-space lift through `MiniMaxH3LatentLift`, and a short full-resolution refinement pass. The Material Planner exposes the toggle, checkpoint selector, refinement step count and sharpness tier; presets keep the portable settings and drop the machine-specific model filename.
 
 ### Changed
 

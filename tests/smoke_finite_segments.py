@@ -323,6 +323,48 @@ def main():
     final_loop = finite.MiniMaxH3FiniteLoopOutput.execute(loop_state)
     assert final_loop[1].shape[0] == merged_loop_images.shape[0]
     assert "Native ComfyUI Loop completed 3" in final_loop[3]
+
+    # Two-stage sampling is a plain low-res pass -> latent lift -> refinement
+    # pass, so the configuration checks must reject impossible schedules before
+    # any checkpoint is touched.
+    for invalid_high_steps in (0, 8, 9):
+        try:
+            finite._two_stage_settings(8, "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors", invalid_high_steps)
+        except ValueError as error:
+            assert "lower than" in str(error), error
+        else:
+            raise AssertionError(f"Invalid refinement step count accepted: {invalid_high_steps}")
+    for invalid_tier in (0, 7):
+        try:
+            finite._two_stage_settings(8, "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors", 4, invalid_tier)
+        except ValueError as error:
+            assert "between 1 and 6" in str(error), error
+        else:
+            raise AssertionError(f"Invalid sharpness tier accepted: {invalid_tier}")
+
+    # The planner payload is copied verbatim into the finite plan, and the
+    # low-resolution helper only rescales the generation canvas.
+    fields = finite._two_stage_fields({
+        "secondPass": True,
+        "secondPassModel": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
+        "secondPassHighSteps": 4, "secondPassTier": 3,
+    })
+    assert fields == {
+        "second_pass": True,
+        "second_pass_model": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
+        "second_pass_high_steps": 4, "second_pass_tier": 3,
+    }
+    assert finite._two_stage_fields({}) == {
+        "second_pass": False, "second_pass_model": "",
+        "second_pass_high_steps": None, "second_pass_tier": None,
+    }
+    low_plan = finite.MiniMaxH3FiniteLowResPlan.execute(
+        plan={"type": "MINIMAX_H3_TIMELINE_PLAN", "width": 1344, "height": 768,
+              "length": 120, "timeline": {"segmentConfig": {"count": 0, "segments": []}}},
+        scale=0.5,
+    )[0]
+    assert (low_plan["width"], low_plan["height"]) == (672, 384)
+    assert low_plan["length"] == 120
     print("finite planning/sampling smoke test: PASS")
 
 

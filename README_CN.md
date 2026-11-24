@@ -232,6 +232,26 @@ Latent 时间步数量和外部采样器的真实 sigma 调度，可用于加速
 最终音轨中。所有分段始终使用采样节点设置的同一个种子。旧的
 `循环分段提示词`、`Latent 循环续段`、`循环片段去重`以及对 PR #15923 的依赖已经移除。
 
+### 潜空间二采：低清采样 → 潜空间放大 → 高清精修
+
+素材规划台里勾选 **开启二采**，选择 `ComfyUI/models/latent_upscale_models/` 中的 MiniMax H3
+2D 放大模型，再设置 **精修步数** 与 **锐度档位**。每个分段会执行三步：
+
+1. 用完整 sigma 调度在 **50% 分辨率** 上采样，得到干净的低清 AV Latent；
+2. 用学习型 2D 放大模型在 **潜空间** 把视频流放大回目标尺寸，音频流与时序长度不变；
+3. 用 `BasicScheduler` 生成一段短调度，在 **高分辨率** 上再采样（默认 8 步调度取 4 步精修，
+   即约 50% 去噪强度）。
+
+这与 SelfLift 的渐进分辨率方案无关：不做噪声加权、不保留低清 carry，放大与精修都在标准
+ComfyUI 节点里完成。段与段之间仍然使用 Drift-Control：低清段用低清网格续接上一段，精修段用
+高清网格续接上一段，因此接缝逻辑与单采一致。
+
+推荐权重 `minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors`（约 364 MB，Apache-2.0），
+来自 [LBH-123-AI/Minimax_h3_latent_Upscaler](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler)。
+本插件只支持 2D 版本：3D 版本与 LTX 放大模型会被拒绝并给出提示。锐度档位 1 最贴近原图，
+6 最锐；不带档位通道的旧权重会忽略该参数。二采只省采样时间，不减显存——精修仍在目标分辨率
+上运行，峰值显存接近直接生成高分辨率。低内存分段采样路径暂不支持二采。
+
 Drift-Control AV 基于 GPL-3.0 项目
 [ComfyUI-MiniMaxH3-Contex-Loop](https://github.com/ethanfel/ComfyUI-MiniMaxH3-Contex-Loop)
 的实验实现进行适配，目前仅建议用于同镜头长链对照测试。

@@ -236,6 +236,33 @@ Drift-Control AV is adapted from
 [ComfyUI-MiniMaxH3-Contex-Loop](https://github.com/ethanfel/ComfyUI-MiniMaxH3-Contex-Loop)
 under GPL-3.0. It remains experimental and is intended for same-shot long-chain comparisons.
 
+### Two-stage sampling: low-res pass, latent lift, high-res refinement
+
+Enable **Two-stage sampling** in the Material Planner, pick a MiniMax H3 2D upscaler from
+`ComfyUI/models/latent_upscale_models/`, then set **Refine steps** and **Sharpness**. Every segment
+runs three steps:
+
+1. sample the complete sigma schedule at **50% resolution** to get a clean low-resolution AV latent;
+2. lift the video stream back to the target size **in latent space** with the learned 2D model; the
+   audio stream and the temporal length are untouched;
+3. build a short `BasicScheduler` schedule and re-sample at **full resolution** (four refinement steps
+   out of an eight-step schedule by default, about 50% denoise strength).
+
+This is unrelated to the SelfLift progressive-resolution scheme: there is no noise weighting and no
+low-resolution carry, and both the lift and the refinement are ordinary ComfyUI nodes. Segments still
+use Drift-Control — the low-resolution pass continues from the previous low-resolution grid and the
+refinement pass continues from the previous full-resolution grid — so the seam behaviour matches
+single-pass sampling.
+
+The recommended checkpoint is `minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors` (~364 MB,
+Apache-2.0) from
+[LBH-123-AI/Minimax_h3_latent_Upscaler](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler).
+Only the 2D variant is supported: 3D and LTX upscalers are rejected with an explicit message.
+Sharpness 1 stays closest to the reference and 6 is the sharpest; checkpoints without the tier
+channel ignore the value. Two-stage sampling saves sampling time but not VRAM — the refinement pass
+still runs at the target resolution, so peak memory is close to direct high-resolution generation.
+The low-memory segment sampler does not support two-stage sampling yet.
+
 ## Credits
 
 - Versions 0.8.0 and earlier bundled a SelfLift progressive-resolution runtime derived from [facok/comfyui-SelfLift](https://github.com/facok/comfyui-SelfLift). This build removes that runtime, the `MiniMaxH3TimelineSelfLiftSampler` node, and the planner's two-stage controls, leaving a single-pass sampling path.

@@ -26,5 +26,7 @@
   "MiniMaxH3SilentAudioSlice": {"display_name":"MiniMax H3 静音音频切片（内部）","description":"参考视频原声关闭时，为本段输出静音音频切片。","inputs":{"plan":{"name":"素材规划"}},"outputs":{"0":{"name":"静音音频"}}},
   "MiniMaxH3LockAudioLatent": {"display_name":"MiniMax H3 锁定音频 Latent（内部）","description":"用已编码的锁定波形替换 H3 目标音频流，并将其排除在去噪之外。","inputs":{"target_latent":{"name":"目标 Latent"},"audio_latent":{"name":"音频 Latent"}},"outputs":{"0":{"name":"锁定 AV Latent"}}},
   "MiniMaxH3LockedAudioMaster": {"display_name":"MiniMax H3 锁定原声主轨（内部）","description":"解码一条与最终视频时长匹配的连续原始波形。","inputs":{"finite_plan":{"name":"有限分段规划"}},"outputs":{"0":{"name":"原始音频"}}},
-  "MiniMaxH3SilentAudioMaster": {"display_name":"MiniMax H3 静音主轨（内部）","description":"参考视频原声关闭时，输出严格对齐时长的静音主轨。","inputs":{"finite_plan":{"name":"有限分段规划"}},"outputs":{"0":{"name":"静音音频"}}}
+  "MiniMaxH3SilentAudioMaster": {"display_name":"MiniMax H3 静音主轨（内部）","description":"参考视频原声关闭时，输出严格对齐时长的静音主轨。","inputs":{"finite_plan":{"name":"有限分段规划"}},"outputs":{"0":{"name":"静音音频"}}},
+  "MiniMaxH3FiniteLowResPlan": {"display_name":"MiniMax H3 低分辨率分段规划（内部）","description":"为低清二采复制一份降低生成分辨率的分段素材规划。","inputs":{"plan":{"name":"本段素材规划"},"scale":{"name":"分辨率缩放"}},"outputs":{"0":{"name":"低分辨率分段规划"}}},
+  "MiniMaxH3LatentLift": {"display_name":"MiniMax H3 潜空间放大","description":"用学习型 2D 放大模型在潜空间放大 MiniMax H3 AV Latent 的视频流，音频与时序长度保持不变。","inputs":{"latent":{"name":"AV Latent"},"target_latent":{"name":"目标尺寸参考"},"upscaler":{"name":"潜空间放大模型"},"sharpness":{"name":"锐度档位"},"precision":{"name":"精度"}},"outputs":{"0":{"name":"放大后的 Latent"}}}
 }
