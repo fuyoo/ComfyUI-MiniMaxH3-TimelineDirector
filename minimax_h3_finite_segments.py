@@ -485,9 +485,11 @@ def _two_stage_settings(
     if step_count < 2:
         raise ValueError("Two-stage sampling requires at least two sampling steps")
     if requested_high_steps is None:
-        # Old saved workflows have no field here. Four refinement steps out of a
-        # common eight-step schedule keeps the usual 50% refinement strength.
-        high_steps = max(1, min(4, step_count - 1))
+        # Old saved workflows have no field here. Default to a 75% refinement
+        # strength: below roughly 0.67 denoise the second pass only nudges the
+        # lifted latent, leaving the upscaler's brightness flattening in place,
+        # which reads as per-frame exposure flicker on the rendered clip.
+        high_steps = max(1, min(step_count - 1, round(step_count * 0.75)))
     else:
         try:
             high_steps = int(requested_high_steps)
@@ -495,11 +497,14 @@ def _two_stage_settings(
             raise ValueError(
                 f"High-resolution sampling steps must be an integer; got {requested_high_steps!r}"
             ) from error
-        if high_steps < 1 or high_steps >= step_count:
+        if high_steps < 1:
             raise ValueError(
-                "High-resolution sampling steps must be at least 1 and lower than "
-                f"the Basic Scheduler step count ({step_count}); got {high_steps}"
+                f"High-resolution sampling steps must be at least 1; got {high_steps}"
             )
+        # The planner cannot see what the Basic Scheduler emits, so a saved
+        # refinement count may exceed a shorter schedule. Clamp instead of
+        # failing the run: the status line reports the value actually used.
+        high_steps = min(high_steps, step_count - 1)
     available = list_upscaler_models()
     compatible = [name for name in available if checkpoint_is_h3_compatible(name)]
     try:

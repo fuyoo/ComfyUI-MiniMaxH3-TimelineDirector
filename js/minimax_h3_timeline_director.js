@@ -327,7 +327,7 @@ window.addEventListener("wheel",event=>{
 },{capture:true,passive:false});
 
 function emptyState() {
-  return { version: 12, fps: 24, globalPrompt:"", secondPass:false, secondPassModel:"", secondPassHighSteps:4, secondPassTier:1, selection: { start: 0, duration: 5 }, videoAudioEnabled: true, videoClips: [], images: [], audios: [], segmentConfig:{count:1,activeIndex:0,mode:"timeline",segments:createWindows([],1,5*24)} };
+  return { version: 12, fps: 24, globalPrompt:"", secondPass:false, secondPassModel:"", secondPassHighSteps:6, secondPassTier:1, selection: { start: 0, duration: 5 }, videoAudioEnabled: true, videoClips: [], images: [], audios: [], segmentConfig:{count:1,activeIndex:0,mode:"timeline",segments:createWindows([],1,5*24)} };
 }
 
 function normalizedAssetIds(values, validIds) {
@@ -345,7 +345,7 @@ function normalizeState(raw) {
   base.globalPrompt = String(raw.globalPrompt || "");
   base.secondPass = raw.secondPass === true;
   base.secondPassModel = String(raw.secondPassModel || "");
-  base.secondPassHighSteps = Math.max(1, Math.floor(num(raw.secondPassHighSteps, 4)));
+  base.secondPassHighSteps = Math.max(1, Math.floor(num(raw.secondPassHighSteps, 6)));
   base.secondPassTier = clamp(Math.floor(num(raw.secondPassTier, 1)), 1, 6);
   base.selection.start = Math.max(0, num(raw.selection?.start, 0));
   base.selection.duration = Math.max(5 / 24, num(raw.selection?.duration, 5));
@@ -699,7 +699,7 @@ class TimelineDirectorUI {
         this.sync(false);
         this.setStatus(tr("secondPassModelChanged",{model:this.state.secondPassModel}));
       } else if (secondPassHighStepsInput && event.target === secondPassHighStepsInput) {
-        this.state.secondPassHighSteps=Math.max(1,Math.floor(num(secondPassHighStepsInput.value,4)));
+        this.state.secondPassHighSteps=Math.max(1,Math.floor(num(secondPassHighStepsInput.value,6)));
         this.sync(false);
         this.setStatus(tr("secondPassHighStepsChanged",{steps:this.state.secondPassHighSteps}));
       } else if (secondPassTierInput && event.target === secondPassTierInput) {

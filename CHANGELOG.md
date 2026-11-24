@@ -30,6 +30,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 
 ### Fixed
 
+- Default the two-stage refinement pass to 75% denoise instead of a fixed four steps. Measured on an AMD R9700, a refinement denoise of 0.50 leaves the per-frame exposure flickering (brightness standard deviation 0.055-0.108 across a clip) because the short second pass only nudges the lifted latent and never corrects the upscaler's brightness flattening; 0.67 and above is stable (0.0016-0.0040). The planner's refinement count now derives from the schedule as `round(steps * 0.75)` and the frontend default moves from 4 to 6 steps.
+- Clamp an explicitly requested refinement step count that exceeds the Basic Scheduler's step count instead of failing the run, since the planner cannot see what the scheduler emits.
 - Keep the nested AV latent on a single device across the latent lift. ComfyUI hands sampled latents to the next node on CPU while the upscaler runs on the compute device, which left the lifted video stream on CUDA and the audio stream on CPU and made `SamplerCustomAdvanced` fail with `Expected all tensors to be on the same device`. `lift_video` now returns to the caller's device and `MiniMaxH3LatentLift` re-unifies both streams.
 - Reject latent-upscaler checkpoints that are not installed instead of guessing from the filename, so a preset that names a missing or 3D checkpoint fails at planning time instead of deep inside the refinement pass.
 - Keep uploaded image/audio removal controls above thumbnails and drag surfaces so their delete buttons remain clickable.
