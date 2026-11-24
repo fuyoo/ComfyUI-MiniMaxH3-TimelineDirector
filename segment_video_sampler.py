@@ -29,7 +29,6 @@ from .minimax_h3_finite_segments import (
     _finite_video_audio_muted,
     _locked_audio_interval,
     _require_finite_plan,
-    _selflift_settings,
     _silent_audio_interval,
 )
 
@@ -305,9 +304,6 @@ class MiniMaxH3FiniteSegmentVideoSampler(io.ComfyNode):
         steps = drift_control_step_count(sigmas)
         if steps < 1:
             raise ValueError("Sampling requires a sigma schedule with at least one step")
-        lift = _selflift_settings(
-            steps, finite.get("second_pass_model", ""), finite.get("second_pass_high_steps"),
-        ) if finite.get("second_pass") else None
         for index, prompt in enumerate(finite["prompts"]):
             number = index + 1
             segment_plan = _finite_plan_for_segment(finite, number)
@@ -323,24 +319,16 @@ class MiniMaxH3FiniteSegmentVideoSampler(io.ComfyNode):
                 audio_vae=audio_vae, iteration_index=index,
                 continue_audio_latent=bool(continue_audio_latent),
             )
-            if lift is not None:
-                sampled = graph.node(
-                    "MiniMaxH3TimelineSelfLiftSampler", id=f"video_sample_{number}",
-                    model=prepared.out(2), positive=prepared.out(0), negative=prepared.out(0),
-                    vae=vae, latent_image=prepared.out(1), sampler=sampler, sigmas=sigmas,
-                    seed=int(seed), cfg=1.0, **lift,
-                )
-            else:
-                noise = graph.node("RandomNoise", id=f"video_noise_{number}", noise_seed=int(seed))
-                guider = graph.node(
-                    "BasicGuider", id=f"video_guider_{number}",
-                    model=prepared.out(2), conditioning=prepared.out(0),
-                )
-                sampled = graph.node(
-                    "SamplerCustomAdvanced", id=f"video_sample_{number}", noise=noise.out(0),
-                    guider=guider.out(0), sampler=sampler, sigmas=sigmas,
-                    latent_image=prepared.out(1),
-                )
+            noise = graph.node("RandomNoise", id=f"video_noise_{number}", noise_seed=int(seed))
+            guider = graph.node(
+                "BasicGuider", id=f"video_guider_{number}",
+                model=prepared.out(2), conditioning=prepared.out(0),
+            )
+            sampled = graph.node(
+                "SamplerCustomAdvanced", id=f"video_sample_{number}", noise=noise.out(0),
+                guider=guider.out(0), sampler=sampler, sigmas=sigmas,
+                latent_image=prepared.out(1),
+            )
             archived = graph.node(
                 "MiniMaxH3SegmentVideoArchive", id=f"video_archive_{number}", finite_plan=finite,
                 state=state, sampled_latent=sampled.out(0), vae=vae, audio_vae=audio_vae,

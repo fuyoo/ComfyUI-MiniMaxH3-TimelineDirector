@@ -59,9 +59,9 @@ def _prompt(label: str):
 def main():
     finite = _load_package(Path(__file__).resolve().parents[1])
 
-    # In two-stage mode, enabling an embedded reference-video soundtrack turns
-    # it into the same zero-denoise/final-master path used by explicit locked
-    # audio. Disabling video audio leaves sound generation to H3.
+    # Enabling an embedded reference-video soundtrack turns it into the same
+    # zero-denoise/final-master path used by explicit locked audio. Disabling
+    # video audio fixes every segment to silence instead of asking H3 for sound.
     video_plan = _plan()
     video_plan["timeline"]["videoAudioEnabled"] = True
     video_plan["timeline"]["videoClips"] = [{
@@ -72,14 +72,12 @@ def main():
         "type": "minimax_h3_finite_segment_plan", "version": 4,
         "mode": "single_segment", "source_plan": video_plan,
         "segment_count": 1, "segment_plans": [video_plan],
-        "prompts": [_prompt("Video")], "second_pass": True,
+        "prompts": [_prompt("Video")],
         "overlap_frames": 0, "segment_overlaps": [0],
         "segment_lengths": [192], "target_output_frames": 192,
     }
     automatic_video_lock = finite._finite_locked_audio_asset(video_finite)
     assert automatic_video_lock["lockKind"] == "timeline_video_audio"
-    video_finite["second_pass"] = False
-    assert finite._finite_locked_audio_asset(video_finite)["lockKind"] == "timeline_video_audio"
     one_pass_video_output = finite.MiniMaxH3FiniteSegmentSampler.execute(
         model=object(), clip=object(), vae=object(), audio_vae=object(),
         finite_plan=video_finite, sampler=object(),
@@ -110,30 +108,26 @@ def main():
     assert "AudioConcat" not in muted_types
     assert "final output is silent" in muted_output[3]
 
-    video_finite["second_pass"] = True
     video_plan["timeline"]["videoAudioEnabled"] = True
     assert finite._finite_video_audio_muted(video_finite) is False
 
-    original_selflift_settings = finite._selflift_settings
-    finite._selflift_settings = lambda *_args, **_kwargs: {
-        "transition_step": 2, "lowres_scale": 0.5, "rho": 0.0,
-        "w_min": 0.5, "w_max": 1.0, "upscaler_model": "test.safetensors",
-    }
-    try:
-        video_output = finite.MiniMaxH3FiniteSegmentSampler.execute(
-            model=object(), clip=object(), vae=object(), audio_vae=object(),
-            finite_plan=video_finite, sampler=object(),
-            sigmas=torch.linspace(1.0, 0.0, 5), seed=100,
-            continue_audio_latent=True, ref_image_size="match",
-        )
-    finally:
-        finite._selflift_settings = original_selflift_settings
-    video_types = [node["class_type"] for node in video_output.expand.values()]
-    assert "MiniMaxH3LockedAudioSlice" in video_types
-    assert "MiniMaxH3LockAudioLatent" in video_types
-    assert "MiniMaxH3LockedAudioMaster" in video_types
-    assert "AudioConcat" not in video_types
-    assert "exact edited timeline waveform" in video_output[3]
+    # Retired two-stage fields may survive in older workflows; they must be
+    # ignored rather than routed into a missing sampler node.
+    legacy_finite = dict(video_finite, second_pass=True)
+    legacy_output = finite.MiniMaxH3FiniteSegmentSampler.execute(
+        model=object(), clip=object(), vae=object(), audio_vae=object(),
+        finite_plan=legacy_finite, sampler=object(),
+        sigmas=torch.linspace(1.0, 0.0, 5), seed=100,
+        continue_audio_latent=True, ref_image_size="match",
+    )
+    legacy_types = {node["class_type"] for node in legacy_output.expand.values()}
+    assert "SamplerCustomAdvanced" in legacy_types
+    assert "MiniMaxH3TimelineSelfLiftSampler" not in legacy_types
+    assert "MiniMaxH3LockedAudioSlice" in legacy_types
+    assert "MiniMaxH3LockAudioLatent" in legacy_types
+    assert "MiniMaxH3LockedAudioMaster" in legacy_types
+    assert "AudioConcat" not in legacy_types
+    assert "exact edited timeline waveform" in legacy_output[3]
 
     planner_schema = finite.MiniMaxH3FiniteSegmentExpansion.define_schema()
     sampler_schema = finite.MiniMaxH3FiniteSegmentSampler.define_schema()

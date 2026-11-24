@@ -23,7 +23,6 @@ from .minimax_h3_finite_segments import (
     MiniMaxH3LockedAudioMaster,
     MiniMaxH3SilentAudioMaster,
 )
-from .selflift_runtime import SelfLiftH3Sampler
 from .preset_nodes import MiniMaxH3PresetExporter, MiniMaxH3PresetLoader
 from .segment_video_sampler import (
     MiniMaxH3FiniteSegmentVideoSampler,
@@ -52,7 +51,6 @@ NODE_CLASS_MAPPINGS = {
     "MiniMaxH3LockAudioLatent": MiniMaxH3LockAudioLatent,
     "MiniMaxH3LockedAudioMaster": MiniMaxH3LockedAudioMaster,
     "MiniMaxH3SilentAudioMaster": MiniMaxH3SilentAudioMaster,
-    "MiniMaxH3TimelineSelfLiftSampler": SelfLiftH3Sampler,
     "MiniMaxH3PresetLoader": MiniMaxH3PresetLoader,
     "MiniMaxH3PresetExporter": MiniMaxH3PresetExporter,
     "MiniMaxH3FiniteSegmentVideoSampler": MiniMaxH3FiniteSegmentVideoSampler,
@@ -81,7 +79,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MiniMaxH3LockAudioLatent": "MiniMax H3 Lock Audio Latent (Internal)",
     "MiniMaxH3LockedAudioMaster": "MiniMax H3 Locked Audio Master (Internal)",
     "MiniMaxH3SilentAudioMaster": "MiniMax H3 Silent Audio Master (Internal)",
-    "MiniMaxH3TimelineSelfLiftSampler": "MiniMax H3 Two-Stage Sampler",
     "MiniMaxH3PresetLoader": "MiniMax H3 Local Preset Loader",
     "MiniMaxH3PresetExporter": "MiniMax H3 Preset Export",
     "MiniMaxH3FiniteSegmentVideoSampler": "MiniMax H3 有限分段采样(低内存版本)",

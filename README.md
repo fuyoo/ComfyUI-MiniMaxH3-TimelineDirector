@@ -24,29 +24,6 @@ motion remains audio-driven while the final soundtrack preserves the uploaded re
 
 [![Lightweight unlimited-length workflow](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/releases/download/v0.6.0/infinite-workflow.webp)](example_workflows/MiniMaxH3全功能合一完全体导演台工作流.json)
 
-## SelfLift two-stage sampling: fast 75% low-res + 25% high-res generation
-
-The Material Planner now integrates a MiniMax H3 adaptation of SelfLift progressive-resolution
-sampling. Enable **Two-stage sampling**, select an H3 Latent Upscaler from
-`ComfyUI/models/latent_upscale_models/`, and set **High-resolution sampling steps**. A recommended
-starting point is `25%` of the scheduler's total steps: for an 8-step schedule, set 2 high-resolution
-steps to run `6 low-resolution steps + latent lift + 2 high-resolution steps`. The high-resolution
-value must be greater than zero and lower than the scheduler's total step count.
-
-![Two-stage toggle, model selector, and high-resolution step control](docs/images/two-stage-controls.png)
-
-This is not a per-segment upscale shortcut. Every later segment carries both the preceding native
-low-resolution latent tail and the final high-resolution context, with Drift-Control applied at both
-resolution stages. The resulting long-video path avoids progressive quality loss from repeated
-resizing or VAE round trips and removes the blur, white flashes, and visible seams normally associated
-with multi-segment generation.
-
-Creator benchmark: a `1536×832`, `29-second` video rendered directly in approximately `10 minutes`
-with a `75%` low-resolution / `25%` high-resolution schedule. Actual speed depends on GPU, VRAM,
-model, step count, and reference complexity. When standalone audio is locked or reference-video source
-audio is enabled, the native zero-denoise AV path restores one continuous source waveform; creator
-tests retain `99%+` content and timing consistency. The final MP4 saver may still re-encode audio.
-
 One workflow covers text-to-video, image-to-video, audio-reference generation, image plus audio,
 reference-video editing, character replacement, motion transfer, digital-human lip sync, and
 multi-segment long videos without visible seams or progressive degradation.
@@ -101,9 +78,8 @@ An editable reference-media timeline for ComfyUI's native **MiniMax H3 Reference
 - Stable `<Picture N>`, `<Video N>`, and `<Audio N>` ordering from UI to H3 inputs.
 - Global and per-segment prompts: the global prompt is reused only when all segment prompts are empty; entering any segment prompt requires completing every segment and disables the global prompt.
 - Decode-time resizing to the node's `width × height` for VRAM protection.
-- Built-in two-stage sampling for every segment, including native low-resolution tail carry, learned H3 latent lifting, and high-resolution Drift-Control continuation; `comfyui-SelfLift` is not required.
-- In both one-stage and two-stage reference-video generation, enabled Video Original Audio is automatically locked through the native AV path and restored as one continuous original waveform. Disabling it fixes the AV audio stream and final master to silence; an explicitly uploaded locked audio asset takes priority.
-- Segmented digital-human generation with locked source audio on the native AV mask/sigma path, preserving the soundtrack and lip-sync guidance through two-stage sampling.
+- Enabled Video Original Audio is automatically locked through the native AV path and restored as one continuous original waveform. Disabling it fixes the AV audio stream and final master to silence; an explicitly uploaded locked audio asset takes priority.
+- Segmented digital-human generation with locked source audio on the native AV mask/sigma path, preserving the soundtrack and lip-sync guidance across segments.
 - Separate merged outputs for timeline soundtracks and standalone reference audio.
 - Timeline state is serialized into the ComfyUI workflow JSON.
 
@@ -147,8 +123,8 @@ leaving the shared preset folder unchanged.
 
 The split nodes can drive ComfyUI's native generic loop. Connect **Initialize Segment Loop** state to
 `Start Loop.initial_iteration_value` and its count to `num_iterations`. Inside the loop, use
-`iteration_index → Select Loop Segment → Plan Encoder → Prepare Loop Segment`, then place either a
-normal sampler or the bundled H3 two-stage sampler and decode the result. Feed **Accumulate Loop Segment**
+`iteration_index → Select Loop Segment → Plan Encoder → Prepare Loop Segment`, then place a
+normal sampler and decode the result. Feed **Accumulate Loop Segment**
 state to both `End Loop.next_iteration_value` and `output_value`; connect `End Loop.outputs` to
 **Finish Segment Loop**. The legacy one-node Finite Segment Sampling path remains available for saved workflows.
 
@@ -167,8 +143,6 @@ git clone https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector.git
 ```
 
 Restart ComfyUI and search for `MiniMax H3`.
-
-The two-stage runtime is bundled with this plugin; do not install `comfyui-SelfLift` separately. Two-stage sampling still requires a compatible MiniMax H3 latent-upscaler checkpoint under `ComfyUI/models/latent_upscale_models/`; the Material Planner lists models from that standard directory automatically.
 
 The source UI is English. Simplified Chinese is provided through ComfyUI's official localization
 system and follows the language selected in ComfyUI settings; restart or reload the frontend after
@@ -210,7 +184,7 @@ Connect the Material Planner's **Segment Plan** directly to **MiniMax H3 Finite 
 
 [Download workflow](example_workflows/MiniMaxH3全功能合一低内存视频输出工作流.json)
 
-This keeps the complete Material Planner and the same one-/two-stage seam logic, but uses **MiniMax H3 Low-Memory Segment Video Sampler**. Every finished segment is decoded, encoded to temporary video, and released immediately; the node sends `VIDEO` directly to `SaveVideo`, making it suitable for longer or higher-resolution runs.
+This keeps the complete Material Planner and the same seam logic, but uses **MiniMax H3 Low-Memory Segment Video Sampler**. Every finished segment is decoded, encoded to temporary video, and released immediately; the node sends `VIDEO` directly to `SaveVideo`, making it suitable for longer or higher-resolution runs.
 
 ### 3. Timeline planning with Prompt generation
 
@@ -264,8 +238,7 @@ under GPL-3.0. It remains experimental and is intended for same-shot long-chain 
 
 ## Credits
 
-- Special thanks to [facok/comfyui-SelfLift](https://github.com/facok/comfyui-SelfLift) for the SelfLift progressive-resolution sampling technology. This plugin deeply adapts that work for MiniMax H3 AV latents, native audio mask/sigma locking, low- and high-resolution long-video continuation, and seam handling, and bundles the required runtime.
-- MiniMax H3 learned latent-upscaler compatibility references [LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler).
+- Versions 0.8.0 and earlier bundled a SelfLift progressive-resolution runtime derived from [facok/comfyui-SelfLift](https://github.com/facok/comfyui-SelfLift). This build removes that runtime, the `MiniMaxH3TimelineSelfLiftSampler` node, and the planner's two-stage controls, leaving a single-pass sampling path.
 - The Omni bridge and prompt-generation workflow reference and adapt [pytraveler/MiniMax-H3-Prompt-Rewriter-ComfyUI](https://github.com/pytraveler/MiniMax-H3-Prompt-Rewriter-ComfyUI).
 - See [MiniMax-AI/MiniMax-H3](https://github.com/MiniMax-AI/MiniMax-H3) for the official model and prompt guidance.
 - Thanks to the maintainers of ComfyUI's native MiniMax H3 and Guide nodes.

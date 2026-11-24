@@ -11,7 +11,6 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-import folder_paths
 from comfy.nested_tensor import NestedTensor
 from comfy_api.latest import io
 from comfy_execution.graph_utils import GraphBuilder
@@ -25,7 +24,6 @@ from .drift_control_av import (
     drift_control_step_count,
     install_drift_control_av_model,
 )
-from .selflift_runtime.h3_upscaler import checkpoint_is_h3_compatible
 from .minimax_h3_timeline_director import (
     TimelinePlan,
     _require_timeline_plan,
@@ -40,57 +38,6 @@ from .minimax_h3_timeline_director import (
 H3_FPS = 24
 FiniteSegmentPlan = io.Custom("MINIMAX_H3_FINITE_SEGMENT_PLAN")
 FiniteLoopState = io.Custom("MINIMAX_H3_FINITE_LOOP_STATE")
-
-
-def _selflift_settings(
-    step_count: int, requested_model: str = "", requested_high_steps=None,
-) -> dict:
-    if step_count < 2:
-        raise ValueError("Two-stage sampling requires at least two sampling steps")
-    if requested_high_steps is None:
-        # Old saved workflows did not contain this field. Keep them usable while
-        # making four full-resolution steps the default for the common 8-step run.
-        high_steps = min(4, step_count - 1)
-    else:
-        try:
-            high_steps = int(requested_high_steps)
-        except (TypeError, ValueError) as error:
-            raise ValueError(
-                f"High-resolution sampling steps must be an integer; got {requested_high_steps!r}"
-            ) from error
-        if high_steps < 1 or high_steps >= step_count:
-            raise ValueError(
-                "High-resolution sampling steps must be at least 1 and lower than "
-                f"the Basic Scheduler step count ({step_count}); got {high_steps}"
-            )
-    transition = step_count - high_steps
-    models = list(folder_paths.get_filename_list("latent_upscale_models"))
-    if not models:
-        raise ValueError(
-            "Two-stage sampling requires a latent upscaler under "
-            "ComfyUI/models/latent_upscale_models"
-        )
-    compatible_models = [name for name in models if checkpoint_is_h3_compatible(name)]
-    if not compatible_models:
-        raise ValueError(
-            "Two-stage MiniMax H3 sampling found no compatible H3 latent upscaler under "
-            "ComfyUI/models/latent_upscale_models. LTX upscalers are not compatible."
-        )
-    selected = str(requested_model or "").strip() or compatible_models[0]
-    if selected not in models:
-        raise ValueError(
-            f"The selected two-stage latent upscaler is unavailable: {selected}"
-        )
-    if not checkpoint_is_h3_compatible(selected):
-        raise ValueError(
-            f"The selected latent upscaler is not compatible with MiniMax H3: {selected}. "
-            f"Select {compatible_models[0]}; LTX upscalers use a different architecture."
-        )
-    return {
-        "transition_step": transition, "lowres_scale": 0.5,
-        "rho": 0.0, "w_min": 0.5, "w_max": 1.0,
-        "upscaler_model": selected,
-    }
 
 
 @lru_cache(maxsize=8)
@@ -124,7 +71,7 @@ def _video_soundtrack_lock_for_plan(plan) -> dict | None:
     """Expose an enabled reference-video soundtrack as one timeline master.
 
     Reference-video generation must preserve the uploaded video's edited
-    soundtrack in both one-stage and two-stage sampling, rather than merely
+    soundtrack during sampling, rather than merely
     offering it to H3 as a paired audio reference.  The synthetic asset keeps
     the existing locked-audio graph
     usable while ``_locked_audio_interval`` sources samples from the edited
@@ -425,9 +372,6 @@ def _prepare_timeline_segments(source):
             "prompts": [global_prompt], "overlap_frames": 0,
             "segment_overlaps": [0], "segment_lengths": [length],
             "target_output_frames": length,
-            "second_pass": bool(source["timeline"].get("secondPass")),
-            "second_pass_model": str(source["timeline"].get("secondPassModel") or ""),
-            "second_pass_high_steps": source["timeline"].get("secondPassHighSteps"),
         }
 
     if config.get("mode") != "timeline" or not 1 <= count <= 64:
@@ -480,9 +424,6 @@ def _prepare_timeline_segments(source):
         "segment_count": len(plans), "segment_plans": plans, "prompts": prompts,
         "overlap_frames": 0, "segment_overlaps": overlaps,
         "segment_lengths": lengths, "target_output_frames": previous_end,
-        "second_pass": bool(source["timeline"].get("secondPass")),
-        "second_pass_model": str(source["timeline"].get("secondPassModel") or ""),
-        "second_pass_high_steps": source["timeline"].get("secondPassHighSteps"),
     }
 
 
@@ -613,14 +554,6 @@ class MiniMaxH3FiniteLatentContinuation(io.ComfyNode):
             gradient=False,
             audio_soft_release=bool(continue_audio_latent),
         )
-        # SelfLift keeps its native pre-lift low-resolution prediction beside
-        # the final high-resolution result. Carry that low-grid state into the
-        # next segment so Drift-Control does not reconstruct it by shrinking
-        # the preceding final high-resolution latent again.
-        previous_low_carry = previous_latent.get("selflift_low_resolution_carry")
-        if previous_low_carry is not None:
-            masked_target = dict(masked_target)
-            masked_target["selflift_previous_low_resolution_carry"] = previous_low_carry
         patched_model = install_drift_control_av_model(
             model, masked_target, sigmas, prefix_steps=details["video_tokens"]
         )
@@ -979,9 +912,6 @@ class MiniMaxH3FiniteLoopSegment(io.ComfyNode):
                 TimelinePlan.Output(display_name="Segment Material Plan"),
                 io.String.Output(display_name="Segment Prompt"),
                 io.Int.Output(display_name="Overlap Frames"),
-                io.Boolean.Output(display_name="Use Two-Stage Sampling"),
-                io.String.Output(display_name="Two-Stage Model"),
-                io.Int.Output(display_name="High-Resolution Steps"),
             ],
         )
 
@@ -998,9 +928,6 @@ class MiniMaxH3FiniteLoopSegment(io.ComfyNode):
             _finite_plan_for_segment(finite, index + 1),
             finite["prompts"][index],
             overlap,
-            bool(finite.get("second_pass")),
-            str(finite.get("second_pass_model") or ""),
-            int(finite.get("second_pass_high_steps") or 1),
         )
 
 
@@ -1311,15 +1238,6 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
             raise ValueError(
                 "Drift-Control AV requires a sigma schedule with at least one sampling step"
             )
-        second_pass = bool(finite.get("second_pass"))
-        selflift_settings = (
-            _selflift_settings(
-                steps,
-                finite.get("second_pass_model", ""),
-                finite.get("second_pass_high_steps"),
-            )
-            if second_pass else None
-        )
 
         for index, prompt in enumerate(finite["prompts"]):
             number = index + 1
@@ -1360,25 +1278,16 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     "MiniMaxH3LockAudioLatent", id=f"fixed_audio_latent_{number}",
                     target_latent=sampling_latent, audio_latent=encoded_audio.out(0),
                 ).out(0)
-            if second_pass:
-                sampled = graph.node(
-                    "MiniMaxH3TimelineSelfLiftSampler", id=f"sample_{number}",
-                    model=continuation.out(3), positive=continuation.out(0),
-                    negative=continuation.out(0), vae=vae,
-                    latent_image=sampling_latent, sampler=sampler, sigmas=sigmas,
-                    seed=int(seed), cfg=1.0, **selflift_settings,
-                )
-            else:
-                noise = graph.node("RandomNoise", id=f"noise_{number}", noise_seed=int(seed))
-                guider = graph.node(
-                    "BasicGuider", id=f"guider_{number}", model=continuation.out(3),
-                    conditioning=continuation.out(0),
-                )
-                sampled = graph.node(
-                    "SamplerCustomAdvanced", id=f"sample_{number}", noise=noise.out(0),
-                    guider=guider.out(0), sampler=sampler, sigmas=sigmas,
-                    latent_image=sampling_latent,
-                )
+            noise = graph.node("RandomNoise", id=f"noise_{number}", noise_seed=int(seed))
+            guider = graph.node(
+                "BasicGuider", id=f"guider_{number}", model=continuation.out(3),
+                conditioning=continuation.out(0),
+            )
+            sampled = graph.node(
+                "SamplerCustomAdvanced", id=f"sample_{number}", noise=noise.out(0),
+                guider=guider.out(0), sampler=sampler, sigmas=sigmas,
+                latent_image=sampling_latent,
+            )
             images = graph.node(
                 "VAEDecode", id=f"decode_video_{number}", samples=sampled.out(0), vae=vae,
             )
@@ -1474,14 +1383,6 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     " Video source audio is disabled, so every segment uses a "
                     "zero-denoise silent audio latent and final output is silent."
                 )
-        if second_pass:
-            status += (
-                f" Two-stage sampling ran on every segment: {selflift_settings['transition_step']} "
-                f"low-resolution step(s), {steps - selflift_settings['transition_step']} "
-                "full-resolution step(s); segment 2+ reuses both the preceding native "
-                "low-resolution tail for the low stage and the preceding final "
-                "high-resolution tail as the masked high-stage opening anchor."
-            )
         if target_output_frames > 0:
             trim_tail_frames = int(finite.get("trim_tail_frames") or 0)
             status += (

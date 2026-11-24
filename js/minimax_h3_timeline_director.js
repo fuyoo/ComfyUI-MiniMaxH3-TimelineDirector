@@ -9,9 +9,6 @@ const UPLOAD_SUBFOLDER = "minimax_h3_timeline_director";
 const DIRECTOR_HEIGHT = 674;
 const MAX_SEGMENT_IMAGES = 9;
 const MAX_SEGMENT_AUDIOS = 3;
-let selfLiftUpscalerModels = [];
-const preferredH3Upscaler = () => selfLiftUpscalerModels.find(name => /(?:minimax|h3)/i.test(name)) || selfLiftUpscalerModels[0] || "";
-const shouldRepairUpscalerSelection = name => !selfLiftUpscalerModels.includes(name) || (!/(?:minimax|h3)/i.test(name) && /(?:minimax|h3)/i.test(preferredH3Upscaler()));
 
 const TIMELINE_EN = {
   globalPrompt: "Global prompt", globalPromptHint: "Used for the current GEN region and reused by every segment when all segment prompts are empty.",
@@ -25,7 +22,7 @@ const TIMELINE_EN = {
   presetNotConnected: "Connect a Local Preset Loader to Import Preset first", presetLoaded: "Loaded preset: {name}", presetLoadFailed: "Preset load failed: {error}",
   refreshPresets: "Refresh local presets",
   selectionStart: "Selection start", referenceDuration: "Reference duration", zoom: "Zoom", fitAll: "Fit all", matchNearestGap: "Match nearest gap",
-  materialSegments: "Material segments", updateSegments: "Update segments", secondPass: "Two-stage sampling", secondPassModel: "Upscaler", secondPassHighSteps: "High-res steps", secondPassModelMissing: "No latent upscaler found", secondPassOn: "Two-stage sampling enabled for every segment", secondPassOff: "Two-stage sampling disabled", secondPassModelChanged: "Two-stage upscaler: {model}", secondPassHighStepsChanged: "High-res sampling steps: {steps}", timelineHelp: "Drag clips/playhead · Edge snapping · Selection duration = generation duration",
+  materialSegments: "Material segments", updateSegments: "Update segments", timelineHelp: "Drag clips/playhead · Edge snapping · Selection duration = generation duration",
   referenceVideo: "Reference video", videoAudio: "Video audio", off: "Off", on: "On", noClipSelected: "No clip selected",
   previewEmpty: "Move the red playhead over a video clip to preview that position", previewTitle: "Low-resolution monitor · up to 480×270 / 12 fps",
   noPreviewVideo: "No video is available for preview", playPreview: "▶ Play preview", pausePreview: "❚❚ Pause preview",
@@ -113,7 +110,6 @@ function installStyles() {
     .m3td-field { display:flex; flex:0 0 auto; align-items:center; gap:5px; color:var(--muted); white-space:nowrap; }
     .m3td-field input,.m3td-field select { width:72px; height:25px; padding:2px 5px; color:var(--text); background:#0d1118;
       border:1px solid #333d50; border-radius:4px; outline:none; user-select:text; }
-    .m3td-field .m3td-upscaler-select { width:280px; max-width:38vw; }
     .m3td-field input:focus,.m3td-field select:focus { border-color:var(--cyan); }
     .m3td-help { flex:1 1 220px; margin-left:auto; color:#9da9bc; text-align:right; }
     .m3td-timeline-shell { display:grid; grid-template-columns:108px minmax(0,1fr); border-bottom:1px solid var(--line); }
@@ -327,7 +323,7 @@ window.addEventListener("wheel",event=>{
 },{capture:true,passive:false});
 
 function emptyState() {
-  return { version: 10, fps: 24, globalPrompt:"", secondPass:false, secondPassModel:"", secondPassHighSteps:4, selection: { start: 0, duration: 5 }, videoAudioEnabled: true, videoClips: [], images: [], audios: [], segmentConfig:{count:1,activeIndex:0,mode:"timeline",segments:createWindows([],1,5*24)} };
+  return { version: 11, fps: 24, globalPrompt:"", selection: { start: 0, duration: 5 }, videoAudioEnabled: true, videoClips: [], images: [], audios: [], segmentConfig:{count:1,activeIndex:0,mode:"timeline",segments:createWindows([],1,5*24)} };
 }
 
 function normalizedAssetIds(values, validIds) {
@@ -343,9 +339,6 @@ function normalizeState(raw) {
   const base = emptyState();
   if (!raw || typeof raw !== "object") return base;
   base.globalPrompt = String(raw.globalPrompt || "");
-  base.secondPass = raw.secondPass === true;
-  base.secondPassModel = String(raw.secondPassModel || "");
-  base.secondPassHighSteps = Math.max(1, Math.floor(num(raw.secondPassHighSteps, 4)));
   base.selection.start = Math.max(0, num(raw.selection?.start, 0));
   base.selection.duration = Math.max(5 / 24, num(raw.selection?.duration, 5));
   base.videoAudioEnabled = raw.videoAudioEnabled !== false;
@@ -410,9 +403,7 @@ class TimelineDirectorUI {
     this.previewClipId = null;
     this.segmentCountDraft = this.state.segmentConfig.count;
     this.activeSegment=this.state.segmentConfig.activeIndex||0;
-    this.upscalerSelectionRepaired=false;
     this.build();
-    if(this.upscalerSelectionRepaired)this.sync(false);
     this.contentResizeObserver = new ResizeObserver(() => this.scheduleNodeHeightSync());
     this.contentResizeObserver.observe(this.root);
     this.bindGenerationWidget();
@@ -562,13 +553,6 @@ class TimelineDirectorUI {
   }
 
   build() {
-    if(this.isPlanner && shouldRepairUpscalerSelection(this.state.secondPassModel)){
-      this.state.secondPassModel=preferredH3Upscaler();
-      this.upscalerSelectionRepaired=true;
-    }
-    const upscalerOptions=selfLiftUpscalerModels.length
-      ? selfLiftUpscalerModels.map(name=>`<option value="${esc(name)}">${esc(name)}</option>`).join("")
-      : `<option value="">${esc(tr("secondPassModelMissing"))}</option>`;
     this.root.className = "m3td";
     this.root.innerHTML = `
       <div class="m3td-head">
@@ -590,9 +574,6 @@ class TimelineDirectorUI {
         <button class="m3td-btn" data-action="fitGap">${esc(tr("matchNearestGap"))}</button>
         <label class="m3td-field">${esc(tr("materialSegments"))} <input data-field="segmentCount" type="number" min="1" max="64" step="1"></label>
         <button class="m3td-btn" data-action="applySegments">${esc(tr("updateSegments"))}</button>
-        ${this.isPlanner?`<label class="m3td-field"><input data-field="secondPass" type="checkbox"> ${esc(tr("secondPass"))}</label>`:""}
-        ${this.isPlanner?`<label class="m3td-field">${esc(tr("secondPassModel"))} <select class="m3td-upscaler-select" data-field="secondPassModel">${upscalerOptions}</select></label>`:""}
-        ${this.isPlanner?`<label class="m3td-field">${esc(tr("secondPassHighSteps"))} <input data-field="secondPassHighSteps" type="number" min="1" step="1" style="width:4.5em"></label>`:""}
         <span class="m3td-help">${esc(tr("timelineHelp"))}</span>
       </div>
       <div class="m3td-timeline-shell">
@@ -672,9 +653,6 @@ class TimelineDirectorUI {
     const durInput = this.root.querySelector('[data-field="selectionDuration"]');
     const zoomInput = this.root.querySelector('[data-field="zoom"]');
     const segmentCountInput = this.root.querySelector('[data-field="segmentCount"]');
-    const secondPassInput = this.root.querySelector('[data-field="secondPass"]');
-    const secondPassModelInput = this.root.querySelector('[data-field="secondPassModel"]');
-    const secondPassHighStepsInput = this.root.querySelector('[data-field="secondPassHighSteps"]');
     this.root.addEventListener("input", event => {
       if(this.hasSegmentWindows()&&(event.target===startInput||event.target===durInput))return;
       if (event.target === startInput) {
@@ -686,19 +664,6 @@ class TimelineDirectorUI {
         this.sync();
       } else if (event.target === segmentCountInput) {
         this.segmentCountDraft=clamp(Math.floor(num(segmentCountInput.value,1)),1,64);
-      } else if (secondPassInput && event.target === secondPassInput) {
-        this.state.secondPass=secondPassInput.checked;
-        this.sync(false);
-        this.render();
-        this.setStatus(tr(this.state.secondPass?"secondPassOn":"secondPassOff"));
-      } else if (secondPassModelInput && event.target === secondPassModelInput) {
-        this.state.secondPassModel=secondPassModelInput.value;
-        this.sync(false);
-        this.setStatus(tr("secondPassModelChanged",{model:this.state.secondPassModel}));
-      } else if (secondPassHighStepsInput && event.target === secondPassHighStepsInput) {
-        this.state.secondPassHighSteps=Math.max(1,Math.floor(num(secondPassHighStepsInput.value,4)));
-        this.sync(false);
-        this.setStatus(tr("secondPassHighStepsChanged",{steps:this.state.secondPassHighSteps}));
       }
     });
     startInput.onchange = () => {if(this.hasSegmentWindows())this.editActiveWindow("move",num(startInput.value)*24);else this.render();};
@@ -801,18 +766,6 @@ class TimelineDirectorUI {
     if(this.hasSegmentWindows())this.selectWindowGeometry();
     this.root.querySelector('[data-action="fitGap"]').disabled=this.hasSegmentWindows();
     this.root.querySelector('[data-field="selectionStart"]').value = this.state.selection.start.toFixed(2);
-    const secondPassInput=this.root.querySelector('[data-field="secondPass"]');
-    if(secondPassInput)secondPassInput.checked = this.state.secondPass === true;
-    const secondPassModelInput=this.root.querySelector('[data-field="secondPassModel"]');
-    if(secondPassModelInput){
-      secondPassModelInput.value=this.state.secondPassModel;
-      secondPassModelInput.disabled=!this.state.secondPass||!selfLiftUpscalerModels.length;
-    }
-    const secondPassHighStepsInput=this.root.querySelector('[data-field="secondPassHighSteps"]');
-    if(secondPassHighStepsInput){
-      secondPassHighStepsInput.value=this.state.secondPassHighSteps;
-      secondPassHighStepsInput.disabled=!this.state.secondPass;
-    }
     this.root.querySelector('[data-field="selectionDuration"]').value = this.state.selection.duration.toFixed(2);
     this.root.querySelector('[data-field="zoom"]').value = this.zoom;
     this.root.querySelector('[data-field="segmentCount"]').value = this.segmentCountDraft;
@@ -1560,9 +1513,6 @@ class TimelineDirectorUI {
   applyPresetPayload(payload) {
     if(!payload?.timeline||typeof payload.timeline!=="object")throw new Error("Preset timeline is missing");
     this.state=normalizeState(payload.timeline);
-    if(this.isPlanner&&shouldRepairUpscalerSelection(this.state.secondPassModel)){
-      this.state.secondPassModel=preferredH3Upscaler();
-    }
     // Reset all selection-dependent UI state before widget callbacks run. A
     // previous four-segment preset can leave activeSegment=3; importing a
     // one-segment preset must not let generation_seconds edit that stale slot.
@@ -1637,10 +1587,7 @@ class TimelineDirectorUI {
 
   reload() {
     this.previewVideo?.pause();this.state=normalizeState(this.readWidget());
-    const repaired=this.isPlanner&&shouldRepairUpscalerSelection(this.state.secondPassModel);
-    if(repaired)this.state.secondPassModel=preferredH3Upscaler();
     this.activeSegment=this.state.segmentConfig.activeIndex||0;this.segmentCountDraft=this.state.segmentConfig.count;this.selectedId=null;this.playhead=this.state.selection.start;this.previewClipId=null;this.bindGenerationWidget();this.syncGenerationWidget();
-    if(repaired)this.sync(false);
     this.render();
   }
   destroy() {
@@ -1674,13 +1621,6 @@ api.addEventListener("minimax_h3_timeline_preset_applied",event=>{
 app.registerExtension({
   name: "MiniMaxH3.TimelineDirector",
   async beforeRegisterNodeDef(nodeType,nodeData) {
-    if(nodeData.name==="MiniMaxH3TimelineSelfLiftSampler"){
-      const values=nodeData?.input?.required?.upscaler_model?.[0];
-      selfLiftUpscalerModels=Array.isArray(values)
-        ? values.filter(name=>name!=="none")
-        : [];
-      return;
-    }
     if(nodeData.name==="MiniMaxH3PresetLoader"){
       await ensureTimelineLocale();
       const originalCreated=nodeType.prototype.onNodeCreated;

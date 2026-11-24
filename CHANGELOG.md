@@ -14,19 +14,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 - Add local configuration-only and complete-media preset folders, a preset browser/loader node, an export node accepting either Material Plan or Segment Plan, and an editable preset-import input on Material Planner.
 - Persist an executed preset back into the Material Planner UI so imported materials, segment timing, prompts, and assignments remain editable after disconnecting the loader.
 - Add a native ComfyUI `Start Loop` / `End Loop` workflow path with public nodes for loop-state initialization, per-iteration segment selection, continuation preparation, overlap-aware accumulation, and final output resolution.
-- Expose per-segment two-stage settings so native Loop workflows can freely choose ordinary sampling, the bundled H3 two-stage sampler, previews, saves, or custom processing inside the loop body.
 
 ### Changed
 
 - New video uploads default to Editable Reference. Remove the Material Planner's Global Prompt textarea in favor of the per-segment prompt editors while retaining old serialized prompt data for workflow compatibility.
-- Make the H3 Plan Encoder and bundled H3 Two-Stage Sampler visible for explicit native Loop workflow construction.
+- Make the H3 Plan Encoder visible for explicit native Loop workflow construction.
 - Keep the original Finite Segment Sampler as a backward-compatible one-node workflow path.
+
+### Removed
+
+- Remove two-stage (SelfLift progressive-resolution) sampling entirely: the bundled `selflift_runtime` package, the `MiniMaxH3TimelineSelfLiftSampler` node, the `selflift_runtime` dependency in the finite and low-memory samplers, the SelfLift mask branch in Drift-Control, and the `configure_selflift_stage` hook.
+- Remove the Material Planner's two-stage toggle, upscaler selector, and high-resolution step control, along with their translations, preset `sampling` metadata, and the `Use Two-Stage Sampling` / `Two-Stage Model` / `High-Resolution Steps` outputs on **Select Loop Segment**. Every segment now runs a single sampling pass through `SamplerCustomAdvanced`.
+- Retired `secondPass`, `secondPassModel`, and `secondPassHighSteps` fields in existing workflows and presets are ignored and stripped instead of raising an error.
 
 ### Fixed
 
 - Keep uploaded image/audio removal controls above thumbnails and drag surfaces so their delete buttons remain clickable.
 - Reset the active segment before applying imported preset widget values, allowing repeated imports when the next preset has fewer segments than the previous one.
-- Prefer and auto-repair selection to a structurally compatible MiniMax H3 latent upscaler when the shared model directory also contains LTX upscalers; reject incompatible checkpoints before low-resolution sampling and report the selected filename clearly.
 - [spill-seg-offload] Evict per-segment decoded frames and the superseded accumulated tensor after merge in FiniteSegmentFinalize; sampled latent, merged output and audio untouched. Prevents RAM OOM on long multi-segment sampler jobs. Set H3_MERGED_FP16=1 to store merged frames in float16 (halves retained bytes; blind-tested, no perceivable difference).
 
 ## [0.8.0] - 2026-09-17

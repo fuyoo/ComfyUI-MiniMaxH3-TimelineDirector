@@ -119,22 +119,6 @@ def main():
 
     assert state.apply_model_wrapper(executor, input="x") == "ok"
     assert torch.equal(captured["denoise_mask"], state.current_video_mask)
-
-    # SelfLift changes only the video spatial grid. Drift-Control must rebuild
-    # its packed mask for that stage while preserving the audio mask exactly.
-    low_video_mask = torch.ones((1, 1, 15, 1, 1), dtype=torch.float32)
-    locked_audio_mask = torch.zeros((1, 1, 1, 8), dtype=torch.float32)
-    state.configure_selflift_stage(
-        (1, 2, 15, 1, 1), low_video_mask, locked_audio_mask,
-    )
-    assert state.apply_model_wrapper(
-        executor, torch.zeros((1, 1, 1)), torch.tensor([0.8])
-    ) == "ok"
-    assert state.current_video_mask.shape == (1, 1, 15, 1, 1)
-    # SelfLift must retain the ordinary sigma-driven Drift-Control release for
-    # video instead of turning the whole continuation prefix into a hard lock.
-    assert abs(state.current_video_mask[0, 0, 0, 0, 0].item() - 0.625) < 1e-6
-    assert torch.unique(state.current_video_mask[0, 0, :7, 0, 0]).numel() > 1
     # Audio has an independent mask: locked source audio remains untouched
     # even while the video prefix is dynamically released.
     assert torch.count_nonzero(state.current_audio_mask) == 0
