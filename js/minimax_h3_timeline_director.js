@@ -1,6 +1,6 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
-import { createWindows, editWindow } from "./segment_windows.mjs";
+import { createWindows, editWindow, windowIndexAt } from "./segment_windows.mjs";
 
 const TIMELINE_NODE_NAMES = new Set(["MiniMaxH3TimelinePlanner", "MiniMaxH3TimelineDirector"]);
 const STYLE_ID = "m3td-style";
@@ -37,7 +37,7 @@ const TIMELINE_EN = {
   presetNotConnected: "Connect a Local Preset Loader to Import Preset first", presetLoaded: "Loaded preset: {name}", presetLoadFailed: "Preset load failed: {error}",
   refreshPresets: "Refresh local presets",
   selectionStart: "Selection start", referenceDuration: "Reference duration", zoom: "Zoom", fitAll: "Fit all", matchNearestGap: "Match nearest gap",
-  materialSegments: "Material segments", updateSegments: "Update segments", secondPass: "Two-stage sampling", secondPassModel: "Latent upscaler", secondPassHighSteps: "Refine steps", secondPassTier: "Sharpness", secondPassModelMissing: "No H3 2D upscaler found", secondPassOn: "Two-stage sampling enabled: low-res pass, latent lift, then refinement", secondPassOff: "Two-stage sampling disabled", secondPassModelChanged: "Two-stage upscaler: {model}", secondPassHighStepsChanged: "Full-resolution refinement steps: {steps}", secondPassTierChanged: "Upscaler sharpness tier: {tier}", timelineHelp: "Drag clips/playhead · Edge snapping · Selection duration = generation duration",
+  materialSegments: "Material segments", updateSegments: "Update segments", secondPass: "Two-stage sampling", secondPassModel: "Latent upscaler", secondPassHighSteps: "Refine steps", secondPassTier: "Sharpness", secondPassModelMissing: "No H3 2D upscaler found", secondPassOn: "Two-stage sampling enabled: low-res pass, latent lift, then refinement", secondPassOff: "Two-stage sampling disabled", secondPassModelChanged: "Two-stage upscaler: {model}", secondPassHighStepsChanged: "Full-resolution refinement steps: {steps}", secondPassTierChanged: "Upscaler sharpness tier: {tier}", timelineHelp: "Drag clips/playhead · Edge snapping · Selection duration = generation duration · Alt-drag grabs the clip under a GEN window",
   referenceVideo: "Reference video", videoAudio: "Video audio", off: "Off", on: "On", noClipSelected: "No clip selected",
   previewEmpty: "Move the red playhead over a video clip to preview that position", previewTitle: "Low-resolution monitor · up to 480×270 / 12 fps",
   noPreviewVideo: "No video is available for preview", playPreview: "▶ Play preview", pausePreview: "❚❚ Pause preview",
@@ -753,9 +753,38 @@ class TimelineDirectorUI {
         this.beginSelectionDrag(e,windowPart.dataset.edge||"move");return;
       }
       const clipElement = target?.closest(".m3td-clip");
+      // A clip's edge grip stays reachable even under a window, otherwise
+      // trimming a reference would first require moving the window away.
+      const clipHandle = target?.closest(".m3td-clip [data-edge]");
+      if (clipHandle && this.stage.contains(clipHandle)) {
+        const owner = clipHandle.closest(".m3td-clip");
+        const clip = this.state.videoClips.find(item => String(item.id) === owner?.dataset.id);
+        this.beginClipDrag(e, clip, clipHandle.dataset.edge || "move");
+        return;
+      }
+      const stageRect = this.stage.getBoundingClientRect();
+      const stageScale = stageRect.width / Math.max(1, this.stage.offsetWidth);
+      const localY = (e.clientY - stageRect.top) / Math.max(.0001, stageScale);
+      const time = this.timeFromClientX(e.clientX);
+      // GEN windows are painted over the clip lanes with a translucent fill.
+      // Resolving the clip first made the window feel frozen whenever a
+      // reference video covered it: the press moved the clip instead.  The
+      // window body now wins inside its own span, and Alt reaches the clip.
+      if (!e.altKey && this.hasSegmentWindows() && localY >= 26 && localY <= 170) {
+        const hit = windowIndexAt(this.state.segmentConfig.segments, time, this.activeSegment || 0);
+        if (hit >= 0) {
+          if (hit !== (this.activeSegment || 0)) {
+            this.activeSegment = hit;
+            this.selectWindowGeometry();
+            this.renderSegments();
+          }
+          this.beginSelectionDrag(e, "move");
+          return;
+        }
+      }
       if (clipElement && this.stage.contains(clipElement)) {
         const clip = this.state.videoClips.find(item => String(item.id) === clipElement.dataset.id);
-        this.beginClipDrag(e, clip, target?.closest("[data-edge]")?.dataset.edge || "move");
+        this.beginClipDrag(e, clip, "move");
         return;
       }
       const selectionPart = target?.closest(".m3td-selection [data-edge]");
@@ -766,30 +795,6 @@ class TimelineDirectorUI {
       if (target?.closest(".m3td-playhead")) {
         this.beginPlayheadDrag(e);
         return;
-      }
-      const stageRect = this.stage.getBoundingClientRect();
-      const stageScale = stageRect.width / Math.max(1, this.stage.offsetWidth);
-      const localY = (e.clientY - stageRect.top) / Math.max(.0001, stageScale);
-      const time = this.timeFromClientX(e.clientX);
-      // The GEN windows are mostly transparent so clips stay grabbable, which
-      // means a press in the middle of a window lands on the track.  Treat any
-      // press inside a window's time span as grabbing that window; otherwise
-      // only the 18px label strip could ever be dragged.
-      if (this.hasSegmentWindows() && localY >= 26 && localY <= 170) {
-        const windows = this.state.segmentConfig.segments;
-        const active = this.activeSegment || 0;
-        const within = index => windows[index] &&
-          time >= windows[index].startFrame / 24 - 1e-6 && time <= windows[index].endFrame / 24 + 1e-6;
-        const hit = within(active) ? active : windows.findIndex((_, i) => within(i));
-        if (hit >= 0) {
-          if (hit !== active) {
-            this.activeSegment = hit;
-            this.selectWindowGeometry();
-            this.renderSegments();
-          }
-          this.beginSelectionDrag(e, "move");
-          return;
-        }
       }
       const selection = this.state.selection;
       if (localY >= 26 && localY <= 170 && time >= selection.start && time <= selection.start + selection.duration) {

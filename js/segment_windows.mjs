@@ -23,6 +23,23 @@ export function createWindows(previous, count, defaultFrames) {
   }
   return result;
 }
+// Resolve which GEN window a press on the timeline belongs to.  Windows paint
+// above the clip lanes, so the hit test must not depend on what is painted
+// underneath; the active window wins a seam it shares with its neighbour.
+export function windowIndexAt(windows, time, activeIndex = 0, epsilon = 1e-6) {
+  const hit = index => {
+    const w = windows?.[index];
+    if (!w) return -1;
+    return time >= w.startFrame / FPS - epsilon && time <= w.endFrame / FPS + epsilon ? index : -1;
+  };
+  const active = hit(activeIndex);
+  if (active >= 0) return active;
+  for (let i = 0; i < (windows?.length || 0); i++) {
+    const found = hit(i);
+    if (found >= 0) return found;
+  }
+  return -1;
+}
 export function editWindow(windows, index, mode, frame) {
   const result=windows.map(s=>({...s})), s=result[index], prev=result[index-1], next=result[index+1];
   if(!s)return result;

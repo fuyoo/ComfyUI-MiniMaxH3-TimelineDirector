@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {createWindows,editWindow,alignedLength} from '../js/segment_windows.mjs';
+import {createWindows,editWindow,alignedLength,windowIndexAt} from '../js/segment_windows.mjs';
 function valid(w){
   // The chain head may sit after zero: dragging it slides the whole plan.
   assert(w[0].startFrame>=0);
@@ -43,4 +43,15 @@ for(let i=0;i<3000;i++){
 }
 assert.equal(createWindows(w,0,243).length,0);
 assert.equal(alignedLength(360),362);
+// Pressing the timeline has to resolve to a window even when a reference clip
+// is painted underneath the translucent fill; a shared seam keeps the window
+// that is already active.
+const hitChain=createWindows([],3,243);
+assert.equal(windowIndexAt(hitChain,15,0),1);
+assert.equal(windowIndexAt(hitChain,9,0),0);
+assert.equal(windowIndexAt(hitChain,9,1),1);
+assert.equal(windowIndexAt(hitChain,hitChain[2].endFrame/24+1,0),-1);
+assert.equal(windowIndexAt(hitChain,-1,0),-1);
+assert.equal(windowIndexAt([],0,0),-1);
+assert.equal(windowIndexAt(createWindows([],1,192),0,0),0);
 console.log('segment window geometry: PASS');
