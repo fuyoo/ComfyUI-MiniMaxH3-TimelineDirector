@@ -1360,6 +1360,11 @@ class MiniMaxH3LatentLift(io.ComfyNode):
         lifted = learned_lift_video(
             video, out_hw, upscaler, tier=int(sharpness), precision=str(precision),
         )
+        # Both streams of the nested AV latent must live on one device: ComfyUI
+        # keeps sampled latents on CPU while the lift runs on the compute device.
+        lifted = lifted.to(device=video.device, dtype=video.dtype)
+        if audio.device != video.device or audio.dtype != video.dtype:
+            audio = audio.to(device=video.device, dtype=video.dtype)
         output = dict(latent)
         # The incoming mask belongs to the low-resolution grid; the refinement
         # pass rebuilds its own mask against the lifted latent.

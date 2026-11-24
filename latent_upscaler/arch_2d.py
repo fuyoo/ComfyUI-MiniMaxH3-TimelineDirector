@@ -930,6 +930,11 @@ def lift_video(video, out_hw, model_name, tier=1, device="cuda", precision="fp16
         precision, torch.float16
     )
     original_dtype = video.dtype
+    # ComfyUI hands sampled latents over on CPU (RAM pressure cache), so the
+    # lift has to run on the compute device and then come back to the caller's
+    # device. Returning a CUDA tensor while the audio stream stays on CPU would
+    # break the nested AV latent that the next sampler packs.
+    original_device = video.device
     source = video.to(device=dev, dtype=compute_dtype)
 
     model = load_model(model_name, dev, precision)
@@ -954,4 +959,4 @@ def lift_video(video, out_hw, model_name, tier=1, device="cuda", precision="fp16
         else:
             torch.cuda.empty_cache()
 
-    return out.to(dtype=original_dtype)
+    return out.to(device=original_device, dtype=original_dtype)
