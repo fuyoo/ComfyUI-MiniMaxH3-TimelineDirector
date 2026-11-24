@@ -1,6 +1,9 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
-import { createWindows, editWindow, windowIndexAt } from "./segment_windows.mjs";
+// The sibling module is cached by the browser independently of this file, so a
+// new export here can link-fail against a stale copy and take the whole widget
+// down.  Bump the query whenever this module's exports change.
+import { createWindows, editWindow, windowIndexAt } from "./segment_windows.mjs?v=20261124b";
 
 const TIMELINE_NODE_NAMES = new Set(["MiniMaxH3TimelinePlanner", "MiniMaxH3TimelineDirector"]);
 const STYLE_ID = "m3td-style";
