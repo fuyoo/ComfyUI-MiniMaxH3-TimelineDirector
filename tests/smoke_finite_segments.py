@@ -59,6 +59,24 @@ def _prompt(label: str):
 def main():
     finite = _load_package(Path(__file__).resolve().parents[1])
 
+    # Dragging the first GEN window slides the whole plan.  The backend accepts a
+    # first window that starts after zero, samples references from that offset,
+    # and still renders only the plan's own span instead of prefixing the gap.
+    offset_plan = _plan()
+    offset_plan["timeline"]["segmentConfig"] = {
+        "count": 2, "mode": "timeline",
+        "segments": [
+            {"startFrame": 48, "endFrame": 240, "prompt": _prompt("One")},
+            {"startFrame": 218, "endFrame": 410, "prompt": _prompt("Two")},
+        ],
+    }
+    offset_finite = finite._prepare_timeline_segments(offset_plan)
+    assert offset_finite["segment_plans"][0]["timeline"]["selection"] == {
+        "start": 2.0, "duration": 8.0,
+    }
+    assert offset_finite["segment_overlaps"] == [0, 22]
+    assert offset_finite["target_output_frames"] == 410 - 48
+
     # Enabling an embedded reference-video soundtrack turns it into the same
     # zero-denoise/final-master path used by explicit locked audio. Disabling
     # video audio fixes every segment to silence instead of asking H3 for sound.

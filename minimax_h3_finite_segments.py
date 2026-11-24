@@ -422,6 +422,7 @@ def _prepare_timeline_segments(source):
 
     plans, prompts, overlaps, lengths = [], [], [], []
     previous_start = previous_end = 0
+    first_start = 0
     for index, segment in enumerate(segments):
         start, end = segment.get("startFrame"), segment.get("endFrame")
         if type(start) is not int or type(end) is not int:
@@ -429,12 +430,18 @@ def _prepare_timeline_segments(source):
         length = end - start
         if start < 0 or length < 5 or (length - 5) % 17 or length > 3592:
             raise ValueError(f"Segment {index + 1} length must be 5 + 17*n frames (up to 150 seconds)")
+        if index == 0:
+            # The first window may start after zero: dragging the chain head
+            # offsets the whole plan, and every reference clip is sampled from
+            # that shifted point.  The finished render still contains only the
+            # plan's own frames, so the output length is end - first_start.
+            first_start = start
         overlap = previous_end - start if index else 0
-        if (not index and start != 0) or (index and (
+        if index and (
             start <= previous_start or end <= previous_end or overlap < 0
             or overlap >= min(length, lengths[-1])
             or (overlap and _valid_guide_frames(overlap) != overlap)
-        )):
+        ):
             raise ValueError(f"Segment {index + 1} must advance in time without gaps and use an H3-aligned overlap")
         plan = _plan_for_segment(source, index + 1)
         plan["timeline"]["selection"] = {"start": start / H3_FPS, "duration": length / H3_FPS}
@@ -451,7 +458,7 @@ def _prepare_timeline_segments(source):
         "mode": "timeline_segments", "source_plan": source,
         "segment_count": len(plans), "segment_plans": plans, "prompts": prompts,
         "overlap_frames": 0, "segment_overlaps": overlaps,
-        "segment_lengths": lengths, "target_output_frames": previous_end,
+        "segment_lengths": lengths, "target_output_frames": previous_end - first_start,
         **_two_stage_fields(source["timeline"]),
     }
 

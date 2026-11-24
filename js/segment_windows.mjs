@@ -16,7 +16,9 @@ export function createWindows(previous, count, defaultFrames) {
     const old=previous[i]||{}, prev=result[i-1];
     const length=alignedLength(Number.isInteger(old.endFrame)?old.endFrame-old.startFrame:defaultFrames);
     const overlap=prev?nearestOverlap(Number.isInteger(old.startFrame)?prev.endFrame-old.startFrame:39,Math.min(length,prev.endFrame-prev.startFrame)-1):0;
-    const start=prev?prev.endFrame-overlap:0;
+    // Re-windowing keeps a dragged head offset instead of snapping it back to
+    // zero, so changing the segment count does not undo the plan's placement.
+    const start=prev?prev.endFrame-overlap:Math.max(0,Number.isInteger(old.startFrame)?old.startFrame:0);
     result.push({...old, images:[...(old.images||[])],audios:[...(old.audios||[])],prompt:old.prompt||"",startFrame:start,endFrame:start+length});
   }
   return result;
@@ -24,8 +26,32 @@ export function createWindows(previous, count, defaultFrames) {
 export function editWindow(windows, index, mode, frame) {
   const result=windows.map(s=>({...s})), s=result[index], prev=result[index-1], next=result[index+1];
   if(!s)return result;
-  const oldEnd=s.endFrame, oldLength=s.endFrame-s.startFrame;
+  const oldStart=s.startFrame, oldEnd=s.endFrame, oldLength=oldEnd-oldStart;
   const outgoing=next?s.endFrame-next.startFrame:0;
+  if(!prev){
+    // Nothing precedes the first window, so dragging it cannot change a seam
+    // overlap like it does further down the chain; instead it slides the whole
+    // plan along the timeline.  The backend accepts a first window that starts
+    // after zero and samples reference clips from that shifted point, so this
+    // stays a real edit rather than a cosmetic one.
+    if(mode==='move'){
+      const delta=Math.max(-oldStart,Math.round(frame)-oldStart);
+      for(const w of result){w.startFrame+=delta;w.endFrame+=delta;}
+      return result;
+    }
+    if(mode==='left'){
+      // The end frame stays on the seam shared with the next window, so the
+      // chain below is not dragged along; only the head's own length changes.
+      // The start may not pass the next window's start, and the length must
+      // stay 5 + 17*n like every other window.
+      const floor=next?Math.max(5,oldEnd-Math.max(0,next.startFrame-1)):5;
+      let length=alignedLength(oldEnd-Math.round(frame),floor);
+      if(length>oldEnd)length=Math.max(5,5+17*Math.floor((oldEnd-5)/17));
+      s.startFrame=oldEnd-length;
+      s.endFrame=oldEnd;
+      return result;
+    }
+  }
   if(mode==='move'||mode==='left') {
     const incoming=prev?nearestOverlap(prev.endFrame-Math.round(frame),Math.min(prev.endFrame-prev.startFrame,oldLength)-1):0;
     s.startFrame=prev?prev.endFrame-incoming:0;

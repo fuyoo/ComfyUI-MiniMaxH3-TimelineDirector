@@ -771,6 +771,26 @@ class TimelineDirectorUI {
       const stageScale = stageRect.width / Math.max(1, this.stage.offsetWidth);
       const localY = (e.clientY - stageRect.top) / Math.max(.0001, stageScale);
       const time = this.timeFromClientX(e.clientX);
+      // The GEN windows are mostly transparent so clips stay grabbable, which
+      // means a press in the middle of a window lands on the track.  Treat any
+      // press inside a window's time span as grabbing that window; otherwise
+      // only the 18px label strip could ever be dragged.
+      if (this.hasSegmentWindows() && localY >= 26 && localY <= 170) {
+        const windows = this.state.segmentConfig.segments;
+        const active = this.activeSegment || 0;
+        const within = index => windows[index] &&
+          time >= windows[index].startFrame / 24 - 1e-6 && time <= windows[index].endFrame / 24 + 1e-6;
+        const hit = within(active) ? active : windows.findIndex((_, i) => within(i));
+        if (hit >= 0) {
+          if (hit !== active) {
+            this.activeSegment = hit;
+            this.selectWindowGeometry();
+            this.renderSegments();
+          }
+          this.beginSelectionDrag(e, "move");
+          return;
+        }
+      }
       const selection = this.state.selection;
       if (localY >= 26 && localY <= 170 && time >= selection.start && time <= selection.start + selection.duration) {
         this.beginSelectionDrag(e, "move");

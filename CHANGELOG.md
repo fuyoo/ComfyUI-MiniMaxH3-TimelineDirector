@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 
 ## [Unreleased]
 
+### Fixed
+
+- The first GEN window can be dragged. It had no predecessor, so the chain editor forced its start frame back to zero and a single-window plan could not be moved at all. Dragging it now slides the whole plan along the timeline, the backend accepts a first window that starts after zero (reference clips are sampled from that offset), and the render still contains only the plan's own frames instead of prefixing the empty gap. Trimming the head keeps the seam shared with the next window and quantizes the length to 5 + 17*n, so the chain below cannot overtake the new start.
+- A press anywhere inside a GEN window now grabs that window. The windows are transparent so clips stay clickable, which meant only the 18px label strip could start a drag and a press in the middle moved the playhead instead.
+
 ### Added
 
 - Add independent per-video reference width and height controls. Values are aligned to H3's 32-pixel grid and flow through reference-video and Guide decoding without changing the generated-video canvas.
