@@ -1687,10 +1687,15 @@ app.registerExtension({
   name: "MiniMaxH3.TimelineDirector",
   async beforeRegisterNodeDef(nodeType,nodeData) {
     if(nodeData.name==="MiniMaxH3LatentLift"){
-      const values=nodeData?.input?.required?.upscaler?.[0];
-      latentLiftUpscalers=Array.isArray(values)
-        ? values.filter(name=>name!=="none"&&!String(name).startsWith("("))
-        : [];
+      // A V3 schema serializes a combo as ["COMBO", {options:[...]}], while older
+      // node definitions put the choices straight at index 0. Reading only [0]
+      // made this list permanently empty, so the planner's checkpoint dropdown
+      // always rendered the "no 2D upscaler" placeholder.
+      const spec=nodeData?.input?.required?.upscaler;
+      const values=Array.isArray(spec?.[0])
+        ? spec[0]
+        : (Array.isArray(spec?.[1]?.options) ? spec[1].options : []);
+      latentLiftUpscalers=values.filter(name=>name!=="none"&&!String(name).startsWith("("));
       return;
     }
     if(nodeData.name==="MiniMaxH3PresetLoader"){

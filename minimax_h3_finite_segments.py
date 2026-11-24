@@ -1329,7 +1329,11 @@ class MiniMaxH3LatentLift(io.ComfyNode):
 
     @classmethod
     def define_schema(cls):
-        models = list_upscaler_models() or ["(place a 2D H3 upscaler in models/latent_upscale_models)"]
+        # Only list checkpoints this loader can actually run: a 3D or foreign
+        # file in the folder would otherwise sit in the dropdown and fail inside
+        # the lift after the low-resolution pass has already been paid for.
+        models = [name for name in list_upscaler_models() if checkpoint_is_h3_compatible(name)]
+        models = models or ["(place a 2D H3 upscaler in models/latent_upscale_models)"]
         return io.Schema(
             node_id="MiniMaxH3LatentLift",
             display_name="MiniMax H3 Latent Lift",
