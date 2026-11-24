@@ -326,17 +326,41 @@ def main():
 
     # Two-stage sampling is a plain low-res pass -> latent lift -> refinement
     # pass, so the configuration checks must reject impossible schedules before
-    # any checkpoint is touched.
-    for invalid_high_steps in (0, 8, 9):
+    # any checkpoint is touched. A refinement count at or above the schedule's
+    # step count is clamped instead of rejected: the planner cannot see what the
+    # Basic Scheduler emits, and failing the whole run would be worse.
+    MODEL_NAME = "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+    try:
+        finite._two_stage_settings(8, MODEL_NAME, 0)
+    except ValueError as error:
+        assert "at least 1" in str(error), error
+    else:
+        raise AssertionError("Zero refinement steps accepted")
+
+    for oversized in (8, 9, 40):
         try:
-            finite._two_stage_settings(8, "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors", invalid_high_steps)
+            resolved = finite._two_stage_settings(8, MODEL_NAME, oversized)
         except ValueError as error:
-            assert "lower than" in str(error), error
+            # No compatible checkpoint on this machine; the clamp already ran.
+            assert "upscaler" in str(error).lower(), error
         else:
-            raise AssertionError(f"Invalid refinement step count accepted: {invalid_high_steps}")
+            assert resolved["high_steps"] == 7, resolved
+            assert resolved["refine_denoise"] < 1.0, resolved
+
+    # An absent count defaults to 75% denoise: below roughly 0.67 the second pass
+    # leaves the upscaler's brightness flattening uncorrected and the clip
+    # flickers frame to frame.
+    try:
+        default_two_stage = finite._two_stage_settings(8, MODEL_NAME)
+    except ValueError as error:
+        assert "upscaler" in str(error).lower(), error
+    else:
+        assert default_two_stage["high_steps"] == 6, default_two_stage
+        assert abs(default_two_stage["refine_denoise"] - 0.75) < 1e-9, default_two_stage
+
     for invalid_tier in (0, 7):
         try:
-            finite._two_stage_settings(8, "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors", 4, invalid_tier)
+            finite._two_stage_settings(8, MODEL_NAME, 4, invalid_tier)
         except ValueError as error:
             assert "between 1 and 6" in str(error), error
         else:

@@ -10,6 +10,18 @@ const DIRECTOR_HEIGHT = 674;
 const MAX_SEGMENT_IMAGES = 9;
 const MAX_SEGMENT_AUDIOS = 3;
 let latentLiftUpscalers = [];
+// A V3 schema serializes a combo as ["COMBO", {options:[...]}], while older node
+// definitions put the choices straight at index 0. Reading only [0] left this
+// list permanently empty, so the planner's checkpoint dropdown always showed
+// the "no 2D upscaler" placeholder.
+const readUpscalerList = nodeData => {
+  const spec = nodeData?.input?.required?.upscaler;
+  const values = Array.isArray(spec?.[0])
+    ? spec[0]
+    : (Array.isArray(spec?.[1]?.options) ? spec[1].options : []);
+  latentLiftUpscalers = values.filter(name => name !== "none" && !String(name).startsWith("("));
+  return latentLiftUpscalers;
+};
 const preferredH3Upscaler = () => latentLiftUpscalers.find(name => /(?:2d|minimax|h3)/i.test(name)) || latentLiftUpscalers[0] || "";
 const shouldRepairUpscalerSelection = name => !latentLiftUpscalers.includes(name) || (!/(?:2d|minimax|h3)/i.test(name) && /(?:2d|minimax|h3)/i.test(preferredH3Upscaler()));
 
@@ -1685,17 +1697,21 @@ api.addEventListener("minimax_h3_timeline_preset_applied",event=>{
 
 app.registerExtension({
   name: "MiniMaxH3.TimelineDirector",
+  async setup() {
+    // Node definitions are walked in the backend mapping's order, where the
+    // planner comes before the lift node, so a planner created early could still
+    // render its dropdown from an empty list. Re-read once the app is up.
+    if (latentLiftUpscalers.length) return;
+    try {
+      const defs = await api.getNodeDefs();
+      readUpscalerList(defs?.MiniMaxH3LatentLift);
+    } catch (error) {
+      console.warn("[MiniMaxH3TimelineDirector] Unable to preload the upscaler list", error);
+    }
+  },
   async beforeRegisterNodeDef(nodeType,nodeData) {
     if(nodeData.name==="MiniMaxH3LatentLift"){
-      // A V3 schema serializes a combo as ["COMBO", {options:[...]}], while older
-      // node definitions put the choices straight at index 0. Reading only [0]
-      // made this list permanently empty, so the planner's checkpoint dropdown
-      // always rendered the "no 2D upscaler" placeholder.
-      const spec=nodeData?.input?.required?.upscaler;
-      const values=Array.isArray(spec?.[0])
-        ? spec[0]
-        : (Array.isArray(spec?.[1]?.options) ? spec[1].options : []);
-      latentLiftUpscalers=values.filter(name=>name!=="none"&&!String(name).startsWith("("));
+      readUpscalerList(nodeData);
       return;
     }
     if(nodeData.name==="MiniMaxH3PresetLoader"){
