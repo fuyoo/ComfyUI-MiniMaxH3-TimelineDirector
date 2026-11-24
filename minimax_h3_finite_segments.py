@@ -1,7 +1,6 @@
 """Plugin-owned finite MiniMax H3 long-video planning and sampling."""
 
 from __future__ import annotations
-import os
 import gc
 
 import copy
@@ -30,6 +29,7 @@ from .latent_upscaler import (
     learned_lift_video,
     list_upscaler_models,
 )
+from . import segment_progress, segment_store
 from .minimax_h3_timeline_director import (
     TimelinePlan,
     _require_timeline_plan,
@@ -297,6 +297,14 @@ def _plan_for_segment(plan, segment_number: int):
     result["prompt_index"] = selected
     result["segment_count"] = configured_count
     return result
+
+
+def _segment_trimmed_frames(length, overlap, index) -> int:
+    """Frames one window contributes after its opening overlap is removed."""
+
+    if int(index) <= 0 or int(overlap) == 0:
+        return int(length)
+    return max(0, int(length) - _valid_guide_frames(int(overlap)))
 
 
 def _finite_plan_for_segment(finite: dict, segment_number: int):
@@ -633,14 +641,18 @@ class MiniMaxH3FiniteLatentContinuation(io.ComfyNode):
                 io.Int.Output(display_name="Actual Overlap Frames"),
                 io.Model.Output(display_name="Sampling Model"),
             ],
+            hidden=[io.Hidden.unique_id],
         )
 
     @classmethod
     def execute(
         cls, positive, target_latent, iteration, overlap_frames,
         continue_audio_latent, model, sigmas, previous_latent=None,
-        previous_images=None, vae=None, audio_vae=None,
+        previous_images=None, vae=None, audio_vae=None, unique_id=None,
     ):
+        # This is the last plugin node before the segment's sampler, so it is
+        # the only place that can announce which window is being denoised.
+        segment_progress.report_node(cls, "sampling", unique_id)
         if int(overlap_frames) == 0:
             # Touching windows are independent: no video or audio continuation.
             return io.NodeOutput(positive, target_latent, 0, model)
@@ -826,48 +838,81 @@ class MiniMaxH3SilentAudioMaster(io.ComfyNode):
         return io.NodeOutput(_silent_audio_interval(first, output_frames=target_frames))
 
 
-class MiniMaxH3FiniteSegmentFinalize(io.ComfyNode):
-    """Internal finite-graph helper that removes decoded overlap."""
+class MiniMaxH3FiniteSegmentCollect(io.ComfyNode):
+    """Decode one segment, remove its opening overlap, and store it for assembly."""
 
     @classmethod
     def define_schema(cls):
         return io.Schema(
-            node_id="MiniMaxH3FiniteSegmentFinalize",
-            display_name="MiniMax H3 Finite Segment Finalize (Internal)",
+            node_id="MiniMaxH3FiniteSegmentCollect",
+            display_name="MiniMax H3 Collect Segment Frames (Internal)",
             category="MiniMax H3/Internal",
+            description=(
+                "Decode one sampled segment, drop the duplicated opening overlap, and keep the frames "
+                "outside the execution cache. Segments are therefore stored once instead of being "
+                "re-concatenated after every window."
+            ),
             is_dev_only=True,
             inputs=[
                 io.Latent.Input("sampled_latent"),
-                io.Image.Input("images"),
-                io.Int.Input("iteration", force_input=True),
-                io.Int.Input("overlap_frames", default=22, min=0, max=3592),
-                io.Boolean.Input("trim_audio_head", default=True),
+                io.Vae.Input("vae"),
                 io.Audio.Input("audio", optional=True),
-                io.Image.Input("accumulated_images", optional=True),
+                io.String.Input("store_key", force_input=True),
+                io.Int.Input("iteration", force_input=True),
+                io.Int.Input("overlap_frames", default=0, min=0, max=3592),
+                io.Boolean.Input("trim_audio_head", default=True),
+                io.Int.Input(
+                    "frame_budget", default=0, min=0,
+                    tooltip="Frames still allowed by the source duration; 0 means no limit.",
+                ),
             ],
             outputs=[
-                io.Latent.Output(display_name="Complete Latent"),
-                io.Image.Output(display_name="Deduplicated Frames"),
-                io.Audio.Output(display_name="Deduplicated Audio"),
+                io.Int.Output(display_name="Frames Stored"),
+                io.Image.Output(display_name="Last Frame"),
+                io.Audio.Output(display_name="Segment Audio"),
             ],
+            hidden=[io.Hidden.unique_id],
         )
 
     @classmethod
     def execute(
-        cls, sampled_latent, images, iteration, overlap_frames,
-        trim_audio_head=True, audio=None, accumulated_images=None,
+        cls, sampled_latent, vae, store_key, iteration, overlap_frames=0,
+        trim_audio_head=True, frame_budget=0, audio=None, unique_id=None,
     ):
-        trim_frames = 0 if int(iteration) <= 0 or int(overlap_frames) == 0 else _valid_guide_frames(int(overlap_frames))
-        if images.shape[0] <= trim_frames:
-            raise ValueError(f"This segment has only {images.shape[0]} frames; cannot remove a {trim_frames}-frame overlap")
-        trimmed_images = images[trim_frames:].clone() if trim_frames else images
-        if accumulated_images is not None:
-            # The preceding segment owns the visual overlap. Preserve its
-            # decoded tail and discard the duplicate opening interval from the
-            # incoming segment before joining the two timelines.
-            trimmed_images = torch.cat((accumulated_images, trimmed_images), dim=0)
+        segment_progress.report_node(cls, "finalizing", unique_id)
+        samples = sampled_latent.get("samples") if isinstance(sampled_latent, dict) else sampled_latent
+        if samples is None:
+            raise ValueError("Every finite segment requires a sampled AV latent")
+        video = samples.unbind()[0] if getattr(samples, "is_nested", False) else samples
+        images = vae.decode(video)
+        if images.ndim == 5:
+            images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
+        trim_frames = (
+            0 if int(iteration) <= 0 or int(overlap_frames) == 0
+            else _valid_guide_frames(int(overlap_frames))
+        )
+        if int(images.shape[0]) <= trim_frames:
+            raise ValueError(
+                f"This segment has only {images.shape[0]} frames; cannot remove a {trim_frames}-frame overlap"
+            )
+        chunk = images[trim_frames:]
+        budget = int(frame_budget)
+        if budget > 0 and int(chunk.shape[0]) > budget:
+            # The plan can decode one extra frame on the last window; the source
+            # duration owns the tail, so drop it here instead of after assembly.
+            chunk = chunk[:budget]
+        # Kept in the decode dtype: the next segment's single-frame guide must
+        # not inherit the store's half precision. `copy=True` keeps it off the
+        # decoded batch's storage so that batch can be released.
+        last_frame = images[-1:].to(device="cpu", copy=True)
+        stored = segment_store.push_images(store_key, int(iteration), chunk)
+        del chunk, images
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         trimmed_audio = audio
-        if audio is not None and bool(trim_audio_head):
+        if audio is not None and bool(trim_audio_head) and trim_frames:
             waveform = audio.get("waveform")
             sample_rate = int(audio.get("sample_rate", 0))
             if waveform is None or sample_rate <= 0:
@@ -876,23 +921,59 @@ class MiniMaxH3FiniteSegmentFinalize(io.ComfyNode):
             if waveform.shape[-1] <= trim_samples:
                 raise ValueError("This segment's audio is too short to remove the overlap")
             trimmed_audio = dict(audio)
-            trimmed_audio["waveform"] = (
-                waveform[..., trim_samples:].clone() if trim_samples else waveform
+            trimmed_audio["waveform"] = waveform[..., trim_samples:].clone()
+        return io.NodeOutput(stored, last_frame, trimmed_audio)
+
+
+class MiniMaxH3FiniteSegmentCombine(io.ComfyNode):
+    """Assemble the stored segments into the final frame and audio batches."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3FiniteSegmentCombine",
+            display_name="MiniMax H3 Assemble Segment Frames (Internal)",
+            category="MiniMax H3/Internal",
+            description=(
+                "Concatenate every stored segment once into a preallocated batch and trim it to the "
+                "source duration. This is the only node that holds the finished video."
+            ),
+            is_dev_only=True,
+            inputs=[
+                io.String.Input("store_key", force_input=True),
+                io.Image.Input("last_frame"),
+                io.Audio.Input("audio"),
+                io.Int.Input("frame_count", default=0, min=0, force_input=True),
+            ],
+            outputs=[
+                io.Image.Output(display_name="Merged Frames"),
+                io.Audio.Output(display_name="Merged Audio"),
+            ],
+            hidden=[io.Hidden.unique_id],
+        )
+
+    @classmethod
+    def execute(cls, store_key, last_frame, audio, frame_count=0, unique_id=None):
+        segment_progress.report_node(cls, "merging", unique_id)
+        # Only an execution-order dependency: the store already holds every
+        # segment by the time the last decoder ran.
+        del last_frame
+        wanted = int(frame_count)
+        images = segment_store.merge_images(store_key, limit=wanted)
+        if wanted > 0 and int(images.shape[0]) < wanted:
+            raise ValueError(
+                f"Generated output has only {images.shape[0]} frames; "
+                f"cannot restore a {wanted}-frame source duration"
             )
-        # spill-seg-offload: release this segment's decoded frames and the
-        # superseded accumulated tensor now that the merged result exists.
-        # Downstream only needs trimmed_images (merged) and sampled_latent.
-        # Audio untouched by design.
-        # Set H3_MERGED_FP16=1 to store merged frames in float16 (halves retained bytes; blind-tested, no perceivable difference)
-        if os.environ.get("H3_MERGED_FP16") == "1":
-            trimmed_images = trimmed_images.to(torch.float16)
-        del images
-        if accumulated_images is not None:
-            del accumulated_images
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        return io.NodeOutput(sampled_latent, trimmed_images, trimmed_audio)
+        output_audio = audio
+        waveform = audio.get("waveform") if isinstance(audio, dict) else None
+        sample_rate = int(audio.get("sample_rate", 0)) if isinstance(audio, dict) else 0
+        if wanted > 0 and waveform is not None and sample_rate > 0:
+            output_samples = round((wanted / H3_FPS) * sample_rate)
+            if waveform.shape[-1] > output_samples:
+                output_audio = dict(audio)
+                output_audio["waveform"] = waveform[..., :output_samples].clone()
+        return io.NodeOutput(images, output_audio)
 
 
 class MiniMaxH3FiniteAudioTrimTail(io.ComfyNode):
@@ -955,7 +1036,9 @@ class MiniMaxH3FiniteOutputTrim(io.ComfyNode):
                 f"Generated output has only {images.shape[0]} frames; "
                 f"cannot restore a {frame_count}-frame source duration"
             )
-        trimmed_images = images[:frame_count].clone()
+        # A view keeps the merged batch's storage shared instead of copying the
+        # whole timeline; the caller already owns it.
+        trimmed_images = images if int(images.shape[0]) == frame_count else images[:frame_count]
         trimmed_audio = audio
         waveform = audio.get("waveform") if isinstance(audio, dict) else None
         sample_rate = int(audio.get("sample_rate", 0)) if isinstance(audio, dict) else 0
@@ -995,7 +1078,8 @@ class MiniMaxH3FiniteLoopInitialize(io.ComfyNode):
             "next_iteration": 0,
             "previous_latent": None,
             "previous_images": None,
-            "merged_images": None,
+            "store_key": segment_store.create(),
+            "written_frames": 0,
             "merged_audio": None,
         }
         return io.NodeOutput(state, int(finite["segment_count"]))
@@ -1152,8 +1236,9 @@ class MiniMaxH3FiniteLoopAccumulate(io.ComfyNode):
             display_name="MiniMax H3 Accumulate Loop Segment",
             category="MiniMax H3/Long Video/Loop",
             description=(
-                "Remove the duplicated opening overlap, append decoded frames and audio, and return the state "
-                "that must connect to End Loop's next_iteration_value."
+                "Remove the duplicated opening overlap, store the decoded frames outside the execution "
+                "cache, and return the state that must connect to End Loop's next_iteration_value. The "
+                "finished video is assembled once by MiniMax H3 Finish Segment Loop."
             ),
             inputs=[
                 FiniteSegmentPlan.Input("finite_plan", display_name="Finite Segment Plan"),
@@ -1166,7 +1251,7 @@ class MiniMaxH3FiniteLoopAccumulate(io.ComfyNode):
             ],
             outputs=[
                 FiniteLoopState.Output(display_name="Next Loop State"),
-                io.Image.Output(display_name="Merged Frames"),
+                io.Image.Output(display_name="Current Segment Frames"),
                 io.Audio.Output(display_name="Merged Audio"),
             ],
         )
@@ -1184,12 +1269,17 @@ class MiniMaxH3FiniteLoopAccumulate(io.ComfyNode):
         trim_frames = 0 if index <= 0 or overlap == 0 else _valid_guide_frames(overlap)
         if images.shape[0] <= trim_frames:
             raise ValueError(f"This segment has only {images.shape[0]} frames; cannot remove a {trim_frames}-frame overlap")
-        current_images = images[trim_frames:].clone() if trim_frames else images
-        merged_images = loop_state.get("merged_images")
-        if merged_images is not None:
-            merged_images = torch.cat((merged_images, current_images), dim=0)
-        else:
-            merged_images = current_images
+        # A view: the decoded batch is already cached by this node's input, so a
+        # copy would double the largest tensor in the loop.
+        current_images = images[trim_frames:]
+        target_frames = int(finite.get("target_output_frames") or 0)
+        written = int(loop_state.get("written_frames") or 0)
+        if target_frames > 0:
+            budget = max(0, target_frames - written)
+            if int(current_images.shape[0]) > budget:
+                current_images = current_images[:budget]
+        store_key = loop_state.get("store_key") or segment_store.create()
+        stored = segment_store.push_images(store_key, index, current_images)
 
         locked_audio = _finite_locked_audio_asset(finite)
         muted_video_audio = _finite_video_audio_muted(finite)
@@ -1222,11 +1312,12 @@ class MiniMaxH3FiniteLoopAccumulate(io.ComfyNode):
             "finite_plan": finite,
             "next_iteration": index + 1,
             "previous_latent": sampled_latent,
-            "previous_images": images,
-            "merged_images": merged_images,
+            "previous_images": images[-1:].clone(),
+            "store_key": store_key,
+            "written_frames": written + stored,
             "merged_audio": merged_audio,
         }
-        return io.NodeOutput(state, merged_images, merged_audio)
+        return io.NodeOutput(state, current_images, merged_audio)
 
 
 class MiniMaxH3FiniteLoopOutput(io.ComfyNode):
@@ -1261,13 +1352,20 @@ class MiniMaxH3FiniteLoopOutput(io.ComfyNode):
             raise ValueError(
                 f"The native Loop completed {completed} of {finite['segment_count']} segments"
             )
-        images = loop_state.get("merged_images")
+        target_output_frames = int(finite.get("target_output_frames") or 0)
         audio = loop_state.get("merged_audio")
         last_latent = loop_state.get("previous_latent")
-        if images is None or audio is None or last_latent is None:
+        store_key = loop_state.get("store_key")
+        if store_key is None or audio is None or last_latent is None:
             raise ValueError("The native Loop did not produce a complete sampled segment state")
-
-        target_output_frames = int(finite.get("target_output_frames") or 0)
+        # One preallocated batch for the whole loop; iterations only spilled
+        # their own frames, so nothing grows quadratically any more.
+        images = segment_store.merge_images(store_key, limit=target_output_frames)
+        if target_output_frames > 0 and int(images.shape[0]) < target_output_frames:
+            raise ValueError(
+                f"Generated output has only {images.shape[0]} frames; "
+                f"cannot restore a {target_output_frames}-frame source duration"
+            )
         if target_output_frames > 0:
             images, audio = MiniMaxH3FiniteOutputTrim.execute(
                 images, audio, target_output_frames,
@@ -1307,10 +1405,12 @@ class MiniMaxH3FiniteLowResPlan(io.ComfyNode):
                 io.Float.Input("scale", default=0.5, min=0.25, max=1.0, step=0.05),
             ],
             outputs=[TimelinePlan.Output(display_name="Low-Resolution Segment Plan")],
+            hidden=[io.Hidden.unique_id],
         )
 
     @classmethod
-    def execute(cls, plan, scale):
+    def execute(cls, plan, scale, unique_id=None):
+        segment_progress.report_node(cls, "lowres", unique_id)
         source = _require_timeline_plan(plan)
         factor = float(scale)
         if not 0.2 <= factor <= 1.0:
@@ -1353,10 +1453,12 @@ class MiniMaxH3LatentLift(io.ComfyNode):
                 io.Combo.Input("precision", options=["fp16", "bf16", "fp32"], default=DEFAULT_PRECISION),
             ],
             outputs=[io.Latent.Output(display_name="Lifted Latent")],
+            hidden=[io.Hidden.unique_id],
         )
 
     @classmethod
-    def execute(cls, latent, target_latent, upscaler, sharpness=1, precision=DEFAULT_PRECISION):
+    def execute(cls, latent, target_latent, upscaler, sharpness=1, precision=DEFAULT_PRECISION, unique_id=None):
+        segment_progress.report_node(cls, "lifting", unique_id)
         samples = latent.get("samples") if isinstance(latent, dict) else None
         if samples is None or not getattr(samples, "is_nested", False):
             raise ValueError("The latent lift requires a nested MiniMax H3 AV latent")
@@ -1426,7 +1528,6 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
         previous_latent = None
         previous_high_latent = None
         previous_images = None
-        merged_images = None
         merged_audio = None
         last_sampled = None
         overlap = int(finite["overlap_frames"])
@@ -1434,6 +1535,13 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
         muted_video_audio = _finite_video_audio_muted(finite)
         fixed_audio = locked_audio is not None or muted_video_audio
         soft_audio = bool(continue_audio_latent) and not fixed_audio
+        # Decoded segments live outside the graph. Chaining them through
+        # `torch.cat` kept every intermediate merged batch cached until the
+        # prompt ended, so host memory grew quadratically with the segment count
+        # and peaked on the last window.
+        store_key = segment_store.create()
+        segment_lengths = finite.get("segment_lengths") or [int(finite.get("length") or 0)] * int(finite["segment_count"])
+        segment_overlaps = finite.get("segment_overlaps") or [overlap] * int(finite["segment_count"])
         steps = drift_control_step_count(sigmas)
         if steps < 1:
             raise ValueError(
@@ -1445,10 +1553,16 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                 steps, finite.get("second_pass_model", ""),
                 finite.get("second_pass_high_steps"), finite.get("second_pass_tier"),
             )
+        segment_total = int(finite["segment_count"])
+        # The source duration caps the assembled batch, so the last window can
+        # drop the frame H3 decodes beyond the plan.
+        target_output_frames = int(finite.get("target_output_frames") or 0)
+        frames_remaining = target_output_frames
+        last_collected = None
 
         for index, prompt in enumerate(finite["prompts"]):
             number = index + 1
-            overlap = int(finite.get("segment_overlaps", [overlap] * finite["segment_count"])[index])
+            overlap = int(segment_overlaps[index])
             segment_plan = _finite_plan_for_segment(finite, number)
             encoder = graph.node(
                 "MiniMaxH3TimelineEncoder", id=f"encode_{number}",
@@ -1456,6 +1570,10 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                 plan=segment_plan,
                 prompt=prompt, ref_image_size=ref_image_size,
             )
+            # Every segment repeats the same classes, so the queue alone cannot
+            # say which one is running. Nodes that belong to a segment announce
+            # themselves; anything outside a finite plan is never registered.
+            segment_progress.register(encoder.id, number, segment_total)
             if two_stage is None:
                 continuation_inputs = {
                     "positive": encoder.out(0), "target_latent": encoder.out(1),
@@ -1471,6 +1589,7 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     "MiniMaxH3FiniteLatentContinuation", id=f"continue_{number}",
                     **continuation_inputs,
                 )
+                segment_progress.register(continuation.id, number, segment_total)
                 sampling_latent = continuation.out(1)
                 if fixed_audio:
                     sampling_latent, _ = _fixed_audio_latent_node(
@@ -1493,6 +1612,7 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     "MiniMaxH3FiniteLowResPlan", id=f"lowres_plan_{number}",
                     plan=segment_plan, scale=two_stage["lowres_scale"],
                 )
+                segment_progress.register(low_plan.id, number, segment_total)
                 low_encoder = graph.node(
                     "MiniMaxH3TimelineEncoder", id=f"encode_low_{number}",
                     clip=clip, vae=vae, audio_vae=audio_vae, plan=low_plan.out(0),
@@ -1512,6 +1632,7 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     "MiniMaxH3FiniteLatentContinuation", id=f"continue_low_{number}",
                     **low_inputs,
                 )
+                segment_progress.register(low_continuation.id, number, segment_total)
                 sampling_latent = low_continuation.out(1)
                 encoded_audio = None
                 if fixed_audio:
@@ -1535,6 +1656,7 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     target_latent=encoder.out(1), upscaler=two_stage["upscaler_model"],
                     sharpness=two_stage["tier"], precision=two_stage["precision"],
                 )
+                segment_progress.register(lifted.id, number, segment_total)
                 refine_sigmas = graph.node(
                     "BasicScheduler", id=f"refine_sigmas_{number}", model=model,
                     scheduler="simple", steps=steps, denoise=two_stage["refine_denoise"],
@@ -1553,6 +1675,7 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     "MiniMaxH3FiniteLatentContinuation", id=f"continue_high_{number}",
                     **high_inputs,
                 )
+                segment_progress.register(high_continuation.id, number, segment_total)
                 high_latent = high_continuation.out(1)
                 if fixed_audio and encoded_audio is not None:
                     high_latent, _ = _fixed_audio_latent_node(
@@ -1571,25 +1694,19 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     guider=high_guider.out(0), sampler=sampler, sigmas=refine_sigmas.out(0),
                     latent_image=high_latent,
                 )
-            images = graph.node(
-                "VAEDecode", id=f"decode_video_{number}", samples=sampled.out(0), vae=vae,
-            )
             audio = graph.node(
                 "VAEDecodeAudio", id=f"decode_audio_{number}", samples=sampled.out(0), vae=audio_vae,
             )
-            finalize_inputs = {}
-            if merged_images is not None:
-                finalize_inputs["accumulated_images"] = merged_images
-            finalized = graph.node(
-                "MiniMaxH3FiniteSegmentFinalize", id=f"finalize_{number}",
-                sampled_latent=sampled.out(0), images=images.out(0), audio=audio.out(0),
-                iteration=index, overlap_frames=overlap,
-                trim_audio_head=not soft_audio,
-                **finalize_inputs,
+            collected = graph.node(
+                "MiniMaxH3FiniteSegmentCollect", id=f"collect_{number}",
+                sampled_latent=sampled.out(0), vae=vae, audio=audio.out(0),
+                store_key=store_key, iteration=index, overlap_frames=overlap,
+                trim_audio_head=not soft_audio, frame_budget=max(0, frames_remaining),
             )
-            current_images, current_audio = finalized.out(1), finalized.out(2)
-            if merged_images is None:
-                merged_images, merged_audio = current_images, current_audio
+            segment_progress.register(collected.id, number, segment_total)
+            current_audio = collected.out(2)
+            if merged_audio is None:
+                merged_audio = current_audio
             else:
                 previous_audio_for_join = merged_audio
                 if soft_audio and overlap > 0:
@@ -1601,20 +1718,23 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     "AudioConcat", id=f"join_audio_{number}",
                     audio1=previous_audio_for_join, audio2=current_audio, direction="after",
                 )
-                merged_images, merged_audio = current_images, audio_join.out(0)
+                merged_audio = audio_join.out(0)
+            frames_remaining -= _segment_trimmed_frames(
+                segment_lengths[index], segment_overlaps[index], index,
+            )
             previous_latent = sampled_low.out(0) if two_stage is not None else sampled.out(0)
             previous_high_latent = sampled.out(0) if two_stage is not None else None
-            previous_images = images.out(0)
+            previous_images = collected.out(1)
+            last_collected = collected
             last_sampled = sampled.out(0)
 
-        target_output_frames = int(finite.get("target_output_frames") or 0)
-        if target_output_frames > 0:
-            output_trim = graph.node(
-                "MiniMaxH3FiniteOutputTrim", id="trim_auto_segment_output",
-                images=merged_images, audio=merged_audio,
-                output_frames=target_output_frames,
-            )
-            merged_images, merged_audio = output_trim.out(0), output_trim.out(1)
+        assembled = graph.node(
+            "MiniMaxH3FiniteSegmentCombine", id="assemble_segment_frames",
+            store_key=store_key, last_frame=last_collected.out(1),
+            audio=merged_audio, frame_count=target_output_frames,
+        )
+        segment_progress.register(assembled.id, segment_total, segment_total)
+        merged_images, merged_audio = assembled.out(0), assembled.out(1)
 
         if locked_audio is not None:
             merged_audio = graph.node(

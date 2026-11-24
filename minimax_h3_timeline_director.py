@@ -42,6 +42,8 @@ from comfy_api.latest import io
 from comfy_extras import nodes_minimax_h3 as h3_nodes
 from server import PromptServer
 
+from . import segment_progress
+
 
 log = logging.getLogger("MiniMaxH3TimelineDirector")
 FPS = 24.0
@@ -1871,10 +1873,12 @@ class MiniMaxH3TimelineEncoder(io.ComfyNode):
                     tooltip="Concatenate standalone reference audio in material-bin order.",
                 ),
             ],
+            hidden=[io.Hidden.unique_id],
         )
 
     @classmethod
-    def execute(cls, clip, vae, audio_vae, plan, prompt, ref_image_size="match") -> io.NodeOutput:
+    def execute(cls, clip, vae, audio_vae, plan, prompt, ref_image_size="match", unique_id=None) -> io.NodeOutput:
+        segment_progress.report_node(cls, "encoding", unique_id)
         conditioning, latent, video_audio, standalone_audio = _encode_timeline_plan(
             plan, clip, vae, audio_vae, prompt, ref_image_size
         )

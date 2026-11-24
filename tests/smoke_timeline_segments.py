@@ -93,9 +93,16 @@ assert [n['overlap_frames'] for n in continuations]==[0,22,0]
 assert 'previous_images' not in continuations[2] and 'previous_latent' not in continuations[2]
 assert len([n for n in nodes if n['class_type']=='MiniMaxH3FiniteAudioTrimTail'])==1
 assert [n['inputs']['plan']['length'] for n in nodes if n['class_type']=='MiniMaxH3TimelineEncoder']==[56,73,39]
-images=torch.zeros(39,2,2,3);audio={'sample_rate':24000,'waveform':torch.ones(1,1,39000)}
-out=finite.MiniMaxH3FiniteSegmentFinalize.execute({},images,2,0,True,audio)
-assert out[1].shape[0]==39 and out[2]['waveform'].shape[-1]==39000
+# Each window stores only its own frames; the remaining frame budget shrinks by
+# the trimmed length of every earlier window.
+collectors=sorted(
+    (n for n in nodes if n['class_type']=='MiniMaxH3FiniteSegmentCollect'),
+    key=lambda n:n['inputs']['iteration'],
+)
+assert len(collectors)==3
+assert [n['inputs']['frame_budget'] for n in collectors]==[146,90,39]
+assert len([n for n in nodes if n['class_type']=='MiniMaxH3FiniteSegmentCombine'])==1
+assert not [n for n in nodes if n['class_type']=='VAEDecode']
 previous=torch.rand(73,2,2,3)
 with patch.object(finite,'_apply_h3_guides',return_value='anchored') as guide:
     out=finite.MiniMaxH3FiniteLatentContinuation.execute('positive',{},2,0,True,'model',None,{},previous,'vae','audio_vae')

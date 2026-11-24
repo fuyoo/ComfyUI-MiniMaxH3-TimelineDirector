@@ -73,6 +73,8 @@ const TIMELINE_EN = {
   maxImages: "Each segment supports up to 9 reference images", maxAudio: "Each segment supports up to 3 reference audio clips", emptyFile: "The file is empty", tooLarge: "The file exceeds the plug-in's 512 MiB safety limit",
   uploading: "Uploading {name} through ComfyUI", uploadSizeHint: "; adjust ComfyUI --max-upload-size and restart", uploadFailed: "ComfyUI upload failed: HTTP {status}{hint}", checking: "Inspecting {name}", mediaCheckFailed: "Media inspection failed: HTTP {status}",
   noVideoTrack: "The uploaded file contains no video track", noAudioTrack: "The uploaded file contains no audio track", addedFile: "Added {name}", failed: "Failed: {error}",
+  liveTitle: "MiniMax H3 long video", liveSegment: "Segment {index} / {total}",
+  liveSampling: "Sampling this segment", liveLowRes: "Low-resolution pass", liveLifting: "Latent lift + refinement", liveFinalizing: "Assembling frames",
 };
 
 let timelineMessages = { ...TIMELINE_EN };
@@ -253,6 +255,24 @@ function installStyles() {
     .m3td-tags { color:#a9d8d4; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .m3td-progress { width:90px; height:4px; overflow:hidden; border-radius:2px; background:#303746; }
     .m3td-progress > i { display:block; height:100%; width:0; background:var(--cyan); }
+    .m3td-live { position:fixed; right:18px; bottom:18px; z-index:12000; box-sizing:border-box; width:252px;
+      padding:10px 12px 11px; color:#e9eef8; background:#141a24f2; border:1px solid #33405a; border-radius:9px;
+      box-shadow:0 10px 30px #00000059; font:12px/1.4 Inter,Segoe UI,Arial,sans-serif; user-select:none;
+      opacity:0; transform:translateY(8px); pointer-events:none; transition:opacity .16s ease, transform .16s ease; }
+    .m3td-live.show { opacity:1; transform:none; pointer-events:auto; }
+    .m3td-live-head { display:flex; align-items:center; gap:6px; margin-bottom:6px; color:#9fb0c9;
+      font-size:11px; letter-spacing:.3px; text-transform:uppercase; }
+    .m3td-live-dot { width:7px; height:7px; border-radius:50%; background:#43d9d1; animation:m3td-pulse 1.6s infinite; }
+    @keyframes m3td-pulse { 0%{box-shadow:0 0 0 0 #43d9d199} 70%{box-shadow:0 0 0 7px #43d9d100} 100%{box-shadow:0 0 0 0 #43d9d100} }
+    .m3td-live-row { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }
+    .m3td-live-seg { color:#fff; font-size:14px; font-weight:700; letter-spacing:.2px; }
+    .m3td-live-stage { color:#43d9d1; font-size:11px; white-space:nowrap; }
+    .m3td-live-bar { position:relative; height:4px; margin-top:8px; overflow:hidden; border-radius:2px; background:#26303f; }
+    .m3td-live-bar > i { display:block; height:100%; width:0; background:linear-gradient(90deg,#2fb6b0,#43d9d1);
+      transition:width .25s ease; }
+    .m3td-live-close { position:absolute; top:5px; right:7px; padding:2px; color:#7f8ba0; background:none; border:0;
+      cursor:pointer; font-size:14px; line-height:1; }
+    .m3td-live-close:hover { color:#fff; }
     .m3td.external-file-drag::after { content:attr(data-drop-label); position:absolute; inset:7px; z-index:50; display:flex;
       align-items:center; justify-content:center; padding:20px; border:2px dashed var(--cyan); border-radius:8px;
       color:#dffffc; background:#071918ef; box-shadow:inset 0 0 40px #43d9d133; font-size:18px; font-weight:700;
@@ -1694,6 +1714,65 @@ api.addEventListener("minimax_h3_timeline_preset_applied",event=>{
     node.__m3td.setStatus(tr("presetLoadFailed",{error:error.message}));
   }
 });
+
+// A finite plan expands into numbered copies of one set of node classes, so the
+// queue shows the same node name for every segment. The backend publishes the
+// segment position as each one starts; this panel is the only place that says
+// "segment 3 / 5" while the render is running.
+const LIVE_STAGE_KEYS = {
+  encoding: "liveEncoding", sampling: "liveSampling", lowres: "liveLowRes",
+  lifting: "liveLifting", finalizing: "liveFinalizing", merging: "liveMerging",
+};
+
+const liveProgress = {
+  el: null, dismissed: false,
+  build() {
+    installStyles();
+    if (this.el) return this.el;
+    if (!document.body) return null;
+    const el = document.createElement("div");
+    el.className = "m3td-live";
+    el.innerHTML = `<button class="m3td-live-close" type="button">×</button>
+      <div class="m3td-live-head"><span class="m3td-live-dot"></span><span class="m3td-live-title"></span></div>
+      <div class="m3td-live-row"><span class="m3td-live-seg"></span><span class="m3td-live-stage"></span></div>
+      <div class="m3td-live-bar"><i></i></div>`;
+    el.querySelector(".m3td-live-close").addEventListener("click", () => {
+      this.dismissed = true;
+      this.hide();
+    });
+    document.body.appendChild(el);
+    this.el = el;
+    return el;
+  },
+  paint(detail) {
+    const index = Math.max(1, Math.round(num(detail?.index, 0)));
+    const total = Math.round(num(detail?.total, 0));
+    if (total < 2) { this.hide(); return; }
+    if (this.dismissed) return;
+    const el = this.build();
+    if (!el) return;
+    const apply = () => {
+      el.querySelector(".m3td-live-title").textContent = tr("liveTitle");
+      el.querySelector(".m3td-live-seg").textContent = tr("liveSegment", { index, total });
+      el.querySelector(".m3td-live-stage").textContent = tr(LIVE_STAGE_KEYS[detail?.stage] || "liveSampling");
+      const bar = el.querySelector(".m3td-live-bar > i");
+      if (bar) bar.style.width = `${Math.round(((index - 1) / total) * 100)}%`;
+      el.classList.add("show");
+    };
+    apply();
+    ensureTimelineLocale().then(() => { if (this.el === el) apply(); });
+  },
+  hide() { this.el?.classList.remove("show"); },
+  finish() { this.hide(); this.dismissed = false; },
+};
+
+api.addEventListener("minimax_h3_segment_progress", event => liveProgress.paint(event?.detail));
+// The queue reports a null node when a prompt ends, and a failed or interrupted
+// render never reports one at all, so every terminal event clears the panel.
+api.addEventListener("executing", event => { if (!event?.detail) liveProgress.finish(); });
+api.addEventListener("execution_success", () => liveProgress.finish());
+api.addEventListener("execution_error", () => liveProgress.finish());
+api.addEventListener("execution_interrupted", () => liveProgress.finish());
 
 app.registerExtension({
   name: "MiniMaxH3.TimelineDirector",

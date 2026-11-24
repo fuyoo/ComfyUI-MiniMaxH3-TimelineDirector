@@ -165,7 +165,11 @@ def main():
     assert len(by_type["MiniMaxH3TimelineEncoder"]) == 3
     assert len(by_type["MiniMaxH3FiniteLatentContinuation"]) == 3
     assert len(by_type["SamplerCustomAdvanced"]) == 3
-    assert len(by_type["MiniMaxH3FiniteSegmentFinalize"]) == 3
+    # Segments are decoded and stored one at a time; only the final assembly
+    # holds the whole timeline, and no node re-concatenates the previous ones.
+    assert len(by_type["MiniMaxH3FiniteSegmentCollect"]) == 3
+    assert len(by_type["MiniMaxH3FiniteSegmentCombine"]) == 1
+    assert "VAEDecode" not in by_type
     assert "ImageBatch" not in by_type
     assert len(by_type["AudioConcat"]) == 2
 
@@ -180,10 +184,14 @@ def main():
     assert "previous_latent" in continuations[1][1]
     assert all("gradient_temporal_mask" not in item[1] for item in continuations)
     assert all("continuation_mode" not in item[1] for item in continuations)
-    finalizers = sorted(by_type["MiniMaxH3FiniteSegmentFinalize"])
-    assert "accumulated_images" not in finalizers[0][1]
-    assert all("accumulated_images" in item[1] for item in finalizers[1:])
-    assert all(item[1]["trim_audio_head"] is False for item in finalizers)
+    collectors = sorted(by_type["MiniMaxH3FiniteSegmentCollect"])
+    assert [item[1]["iteration"] for item in collectors] == [0, 1, 2]
+    assert all(item[1]["trim_audio_head"] is False for item in collectors)
+    assert all("accumulated_images" not in item[1] for item in collectors)
+    store_keys = {item[1]["store_key"] for item in collectors}
+    assert len(store_keys) == 1 and store_keys != {""}
+    assembled = by_type["MiniMaxH3FiniteSegmentCombine"][0][1]
+    assert assembled["store_key"] in store_keys
     assert len(by_type["MiniMaxH3FiniteAudioTrimTail"]) == 2
     assert "Drift-Control AV 39-frame" in output[3]
     assert "Soft AV half-cosine release" in output[3]
@@ -209,11 +217,12 @@ def main():
         ]
         assert len(drift_continuations) == 3
         assert all("continuation_mode" not in item for item in drift_continuations)
-        drift_finalizers = [
+        drift_collectors = [
             node["inputs"] for node in drift_output.expand.values()
-            if node["class_type"] == "MiniMaxH3FiniteSegmentFinalize"
+            if node["class_type"] == "MiniMaxH3FiniteSegmentCollect"
         ]
-        assert all(item["trim_audio_head"] is False for item in drift_finalizers)
+        assert len(drift_collectors) == 3
+        assert all(item["trim_audio_head"] is False for item in drift_collectors)
         assert sum(
             node["class_type"] == "MiniMaxH3FiniteAudioTrimTail"
             for node in drift_output.expand.values()
@@ -238,7 +247,7 @@ def main():
         for node in short_output.expand.values()
         if node["class_type"] in {
             "MiniMaxH3FiniteLatentContinuation",
-            "MiniMaxH3FiniteSegmentFinalize",
+            "MiniMaxH3FiniteSegmentCollect",
             "MiniMaxH3FiniteAudioTrimTail",
         }
     )
@@ -253,17 +262,35 @@ def main():
     )[0]
     assert tail_trimmed["waveform"].shape[-1] == sample_rate * 4 - round(39 / 24 * sample_rate)
 
-    # The preceding segment owns the visual overlap: keep its complete tail
-    # and remove the matching opening frames from the incoming segment.
-    preceding = torch.ones((8, 1, 1, 1), dtype=torch.float32)
-    incoming = torch.full((8, 1, 1, 1), 2.0, dtype=torch.float32)
-    joined = finite.MiniMaxH3FiniteSegmentFinalize.execute(
-        {"samples": torch.zeros(1)}, incoming, iteration=1,
-        overlap_frames=5, accumulated_images=preceding,
-    )[1]
-    assert joined.shape[0] == 11
-    assert torch.all(joined[:8] == 1)
-    assert torch.all(joined[8:] == 2)
+    # Segments are stored one at a time and assembled once. The opening overlap
+    # of every segment after the first is dropped, and the previous segment owns
+    # the shared frames, so nothing is duplicated in the finished timeline.
+    class _FakeVae:
+        def __init__(self, frames):
+            self.frames = frames
+
+        def decode(self, latent):
+            return self.frames
+
+    store_key = finite.segment_store.create()
+    first_stored = finite.MiniMaxH3FiniteSegmentCollect.execute(
+        sampled_latent={"samples": torch.zeros(1)}, vae=_FakeVae(torch.ones((12, 2, 2, 3))),
+        store_key=store_key, iteration=0, overlap_frames=5, trim_audio_head=False,
+        frame_budget=0,
+    )
+    second_stored = finite.MiniMaxH3FiniteSegmentCollect.execute(
+        sampled_latent={"samples": torch.zeros(1)}, vae=_FakeVae(torch.full((12, 2, 2, 3), 2.0)),
+        store_key=store_key, iteration=1, overlap_frames=5, trim_audio_head=False,
+        frame_budget=0,
+    )
+    assert first_stored[0] == 12 and second_stored[0] == 7
+    assert second_stored[1].shape[0] == 1  # single-frame guide for the next window
+    assert finite.segment_store.frames(store_key) == 19
+    joined = finite.MiniMaxH3FiniteSegmentCombine.execute(
+        store_key=store_key, last_frame=second_stored[1], audio=accumulated, frame_count=0,
+    )[0]
+    assert joined.shape[0] == 19
+    assert torch.all(joined[:12] == 1) and torch.all(joined[12:] == 2)
 
     images = torch.arange(1467, dtype=torch.float32).reshape(1467, 1, 1, 1)
     long_audio = {
@@ -318,10 +345,13 @@ def main():
             iteration_index=index, continue_audio_latent=True,
         )
     assert loop_state["next_iteration"] == 3
-    assert merged_loop_images.shape[0] == 60 + 2 * (60 - 39)
+    # The accumulator now reports the frames of its own iteration only; the
+    # timeline is assembled once when the loop finishes.
+    assert merged_loop_images.shape[0] == 60 - 39
     assert merged_loop_audio["waveform"].shape[-1] > 0
+    assert finite.segment_store.frames(loop_state["store_key"]) == 60 + 2 * (60 - 39)
     final_loop = finite.MiniMaxH3FiniteLoopOutput.execute(loop_state)
-    assert final_loop[1].shape[0] == merged_loop_images.shape[0]
+    assert final_loop[1].shape[0] == 60 + 2 * (60 - 39)
     assert "Native ComfyUI Loop completed 3" in final_loop[3]
 
     # Two-stage sampling is a plain low-res pass -> latent lift -> refinement
@@ -382,6 +412,20 @@ def main():
         "second_pass": False, "second_pass_model": "",
         "second_pass_high_steps": None, "second_pass_tier": None,
     }
+    # The progress table is keyed by the id ComfyUI reports while a node runs.
+    # V3 nodes receive it as `cls.hidden.unique_id` on the per-execution class
+    # clone, so an `execute(..., unique_id=None)` default stays None under
+    # ComfyUI even though the schema requests it.
+    class _Reporting:
+        class hidden:
+            unique_id = "collect_2"
+
+    finite.segment_progress.register("collect_2", 2, 3)
+    assert finite.segment_progress.node_id(_Reporting) == "collect_2"
+    assert finite.segment_progress.node_id(_Reporting, "explicit") == "explicit"
+    assert finite.segment_progress.node_id(type("Bare", (), {"hidden": None})) is None
+    finite.segment_progress.forget()
+
     low_plan = finite.MiniMaxH3FiniteLowResPlan.execute(
         plan={"type": "MINIMAX_H3_TIMELINE_PLAN", "width": 1344, "height": 768,
               "length": 120, "timeline": {"segmentConfig": {"count": 0, "segments": []}}},

@@ -12,7 +12,8 @@ EXPECTED_NODES = {
     "MiniMaxH3TimelineEncoder", "MiniMaxH3OmniPromptBridge",
     "MiniMaxH3AddLatentGuide", "MiniMaxH3VisualDifferenceMetrics",
     "MiniMaxH3FiniteSegmentExpansion", "MiniMaxH3FiniteSegmentSampler",
-    "MiniMaxH3FiniteLatentContinuation", "MiniMaxH3FiniteSegmentFinalize",
+    "MiniMaxH3FiniteLatentContinuation", "MiniMaxH3FiniteSegmentCollect",
+    "MiniMaxH3FiniteSegmentCombine",
     "MiniMaxH3FiniteAudioTrimTail", "MiniMaxH3FiniteOutputTrim",
     "MiniMaxH3FiniteLoopInitialize", "MiniMaxH3FiniteLoopSegment",
     "MiniMaxH3FiniteLoopPrepare", "MiniMaxH3FiniteLoopAccumulate",
@@ -77,6 +78,7 @@ def main() -> None:
         "drift_control_av.py",
         "preset_nodes.py",
         "segment_video_sampler.py",
+        "segment_store.py",
         "js/minimax_h3_timeline_director.js",
     ):
         source = (ROOT / relative).read_text(encoding="utf-8")
