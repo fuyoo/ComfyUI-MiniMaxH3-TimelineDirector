@@ -25,11 +25,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 ### Removed
 
 - Remove two-stage (SelfLift progressive-resolution) sampling entirely: the bundled `selflift_runtime` package, the `MiniMaxH3TimelineSelfLiftSampler` node, the `selflift_runtime` dependency in the finite and low-memory samplers, the SelfLift mask branch in Drift-Control, and the `configure_selflift_stage` hook.
-- Remove the Material Planner's two-stage toggle, upscaler selector, and high-resolution step control, along with their translations, preset `sampling` metadata, and the `Use Two-Stage Sampling` / `Two-Stage Model` / `High-Resolution Steps` outputs on **Select Loop Segment**. Every segment now runs a single sampling pass through `SamplerCustomAdvanced`.
-- Retired `secondPass`, `secondPassModel`, and `secondPassHighSteps` fields in existing workflows and presets are ignored and stripped instead of raising an error.
+- Remove the Material Planner's SelfLift two-stage toggle wiring: the SelfLift upscaler selector and high-resolution step control, their SelfLift-specific translations, the preset `sampling` metadata, and the `Use Two-Stage Sampling` / `Two-Stage Model` / `High-Resolution Steps` outputs on **Select Loop Segment**. Two-stage sampling itself is now provided by the learned 2D latent upscaler path listed above.
+- Older workflows and presets that still carry `secondPass`, `secondPassModel`, and `secondPassHighSteps` keep working: those fields now drive the new two-stage path, and an unavailable checkpoint name falls back to an installed 2D upscaler.
 
 ### Fixed
 
+- Keep the nested AV latent on a single device across the latent lift. ComfyUI hands sampled latents to the next node on CPU while the upscaler runs on the compute device, which left the lifted video stream on CUDA and the audio stream on CPU and made `SamplerCustomAdvanced` fail with `Expected all tensors to be on the same device`. `lift_video` now returns to the caller's device and `MiniMaxH3LatentLift` re-unifies both streams.
+- Reject latent-upscaler checkpoints that are not installed instead of guessing from the filename, so a preset that names a missing or 3D checkpoint fails at planning time instead of deep inside the refinement pass.
 - Keep uploaded image/audio removal controls above thumbnails and drag surfaces so their delete buttons remain clickable.
 - Reset the active segment before applying imported preset widget values, allowing repeated imports when the next preset has fewer segments than the previous one.
 - [spill-seg-offload] Evict per-segment decoded frames and the superseded accumulated tensor after merge in FiniteSegmentFinalize; sampled latent, merged output and audio untouched. Prevents RAM OOM on long multi-segment sampler jobs. Set H3_MERGED_FP16=1 to store merged frames in float16 (halves retained bytes; blind-tested, no perceivable difference).

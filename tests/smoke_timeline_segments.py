@@ -116,19 +116,35 @@ with patch.object(
 assert carried[1]['samples']=='masked' and carried[3]=='patched'
 assert 'selflift_previous_low_resolution_carry' not in carried[1]
 
-# Retired two-stage fields may survive inside an older timeline; they must be
-# ignored instead of routing every segment into a sampler that no longer exists.
+# Two-stage fields inside a timeline route every segment through the low-res
+# pass, a latent lift, and a refinement pass.  SelfLift must stay retired.
 legacy=copy.deepcopy(source)
 legacy['timeline']['secondPass']=True
-legacy['timeline']['secondPassModel']='minimax_h3_latent_upscaler_3d_bf16.safetensors'
+legacy['timeline']['secondPassModel']='h3_2d_fixture.safetensors'
 legacy['timeline']['secondPassHighSteps']=5
-legacy_result=finite.MiniMaxH3FiniteSegmentSampler.execute(
-    model='model',clip='clip',vae='vae',audio_vae='audio_vae',finite_plan=legacy,
+with patch.object(finite,'list_upscaler_models',return_value=['h3_2d_fixture.safetensors']), \
+     patch.object(finite,'checkpoint_is_h3_compatible',return_value=True):
+    legacy_result=finite.MiniMaxH3FiniteSegmentSampler.execute(
+        model='model',clip='clip',vae='vae',audio_vae='audio_vae',finite_plan=legacy,
+        sampler='sampler',sigmas=torch.tensor([1.,.85,.7,.55,.4,.25,.15,.08,0.]),
+        seed=7,continue_audio_latent=True,
+    )
+legacy_nodes=list(legacy_result.expand.values())
+legacy_classes=[n['class_type'] for n in legacy_nodes]
+# Three timeline windows, two sampling passes each.
+assert legacy_classes.count('SamplerCustomAdvanced')==6
+assert legacy_classes.count('MiniMaxH3LatentLift')==3
+assert not [n for n in legacy_nodes if n['class_type']=='MiniMaxH3TimelineSelfLiftSampler']
+assert 'Two-stage' in legacy_result[3]
+
+# Without the two-stage fields the graph keeps a single pass per window.
+plain_result=finite.MiniMaxH3FiniteSegmentSampler.execute(
+    model='model',clip='clip',vae='vae',audio_vae='audio_vae',finite_plan=copy.deepcopy(source),
     sampler='sampler',sigmas=torch.tensor([1.,.85,.7,.55,.4,.25,.15,.08,0.]),
     seed=7,continue_audio_latent=True,
 )
-legacy_nodes=list(legacy_result.expand.values())
-assert len([n for n in legacy_nodes if n['class_type']=='SamplerCustomAdvanced'])==3
-assert not [n for n in legacy_nodes if n['class_type']=='MiniMaxH3TimelineSelfLiftSampler']
-assert 'Two-stage' not in legacy_result[3]
+plain_classes=[n['class_type'] for n in plain_result.expand.values()]
+assert plain_classes.count('SamplerCustomAdvanced')==3
+assert 'MiniMaxH3LatentLift' not in plain_classes
+assert 'Two-stage' not in plain_result[3]
 print('timeline segment planning and execution graph: PASS')

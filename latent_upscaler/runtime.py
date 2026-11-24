@@ -70,6 +70,11 @@ def _header_keys(model_name: str) -> set[str] | None:
 def architecture(model_name: str) -> str | None:
     """Return ``"2d"`` for a compatible checkpoint, otherwise None."""
 
+    # Presets travel between machines and may still carry a filename that is
+    # not installed here; a missing file can never lift a latent, so reject it
+    # before the filename heuristic gets a chance to guess.
+    if _model_path(model_name) is None:
+        return None
     keys = _header_keys(model_name)
     if keys is None:
         # PyTorch checkpoints have no cheap header reader; trust the filename so

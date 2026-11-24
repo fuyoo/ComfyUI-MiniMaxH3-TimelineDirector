@@ -58,7 +58,13 @@ def main() -> None:
             assert not (Path(config_folder) / "media").exists()
             serialized = json.dumps(config_data)
             assert "machine-specific" not in serialized and "lora" not in serialized.lower()
-            assert "secondPass" not in serialized and "sampling" not in config_data
+            # Portable two-stage settings survive; the machine-specific model
+            # filename does not, so a preset can move between workstations.
+            portable = config_data["timeline"]
+            assert portable.get("secondPass") is True
+            assert portable.get("secondPassHighSteps") == 2
+            assert "secondPassModel" not in serialized
+            assert "sampling" not in config_data
             assert "private.mp4" not in serialized and "peaks" not in serialized
 
             complete_folder, _ = preset.MiniMaxH3PresetExporter.execute(
@@ -67,7 +73,8 @@ def main() -> None:
             assert (Path(complete_folder) / "media" / "videos" / "clip.mp4").read_bytes() == b"video"
             loaded, name, _ = preset.MiniMaxH3PresetLoader.execute(Path(complete_folder).name)
             assert name == Path(complete_folder).name
-            assert "secondPass" not in json.dumps(loaded["timeline"])
+            assert loaded["timeline"].get("secondPass") is True
+            assert "secondPassModel" not in json.dumps(loaded["timeline"])
             for collection in ("videoClips", "images", "audios"):
                 for asset in loaded["timeline"][collection]:
                     assert (input_root / asset["file"]).is_file()
