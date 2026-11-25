@@ -105,6 +105,21 @@ def _concat_audio(left: dict | None, right: dict) -> dict:
     }
 
 
+def _audio_window(audio: dict | None, start_frame: int, end_frame: int) -> dict | None:
+    """Slice the accumulated waveform to the frames one spilled segment holds."""
+
+    waveform = audio.get("waveform") if isinstance(audio, dict) else None
+    sample_rate = int(audio.get("sample_rate") or 0) if isinstance(audio, dict) else 0
+    if waveform is None or sample_rate <= 0:
+        return None
+    total = int(waveform.shape[-1])
+    start = max(0, min(round(int(start_frame) / H3_FPS * sample_rate), total))
+    end = max(start, min(round(int(end_frame) / H3_FPS * sample_rate), total))
+    if end <= start:
+        return None
+    return {"waveform": waveform[..., start:end].clone(), "sample_rate": sample_rate}
+
+
 class MiniMaxH3SegmentVideoInitialize(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -194,20 +209,30 @@ class MiniMaxH3SegmentVideoArchive(io.ComfyNode):
             current = current[:target - written]
         directory = _inside_spill(state["spill_directory"])
         path = directory / f"segment_{index + 1:03d}.mp4"
-        video = InputImpl.VideoFromComponents(
-            Types.VideoComponents(images=current, frame_rate=Fraction(H3_FPS)),
-            bit_depth=8,
-            color_space="sRGB",
-        )
-        video.save_to(path, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264, crf=18.0)
 
         merged_audio = state.get("merged_audio")
+        segment_audio = None
         if locked is None and not muted:
             soft = bool(state.get("continue_audio_latent"))
             current_audio = audio if soft else _trim_audio_head(audio, trim_frames)
             if merged_audio is not None and soft and trim_frames:
                 merged_audio = _trim_audio_tail(merged_audio, trim_frames)
             merged_audio = _concat_audio(merged_audio, current_audio)
+            # The spilled file is both a preview and a rescue artefact, so it
+            # carries the slice of the accumulated waveform that matches the
+            # frames it holds.  Assembly still muxes the whole waveform and
+            # ignores per-file audio, so the soundtrack cannot double up.
+            segment_audio = _audio_window(
+                merged_audio, written, written + int(current.shape[0])
+            )
+        video = InputImpl.VideoFromComponents(
+            Types.VideoComponents(
+                images=current, audio=segment_audio, frame_rate=Fraction(H3_FPS),
+            ),
+            bit_depth=8,
+            color_space="sRGB",
+        )
+        video.save_to(path, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264, crf=18.0)
 
         files = list(state.get("video_files", []))
         files.append(str(path))
