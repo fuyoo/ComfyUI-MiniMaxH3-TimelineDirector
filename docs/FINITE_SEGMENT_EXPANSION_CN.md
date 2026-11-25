@@ -28,11 +28,17 @@
 
 ## 当前边界
 
-- 时间框最多 64 段；实际可运行数量受显存、内存和 ComfyUI 单次执行能力限制。
+- 时间框上限 9999 段；实际可运行数量受显存、内存和 ComfyUI 单次执行能力限制。
 - 不包含磁盘片段缓存、选择性单段重跑或按媒体总时长自动切片。
-- 合并画面在保存前仍需要完整驻留内存（1 份成片），因此超长或高分辨率成片请改用低内存版本；
-  分段的中间结果已改为落盘暂存，不再逐段叠加。设置 `H3_MERGED_FP16=1` 可让成片帧以 float16 驻留（内存减半）。
-- 磁盘暂存使用 `ComfyUI/user/minimax_h3_finite_segments/<运行编号>/`（`H3_SEGMENT_STORE_DIR` 可改到大容量磁盘），拼合完成后自动删除；异常中断的残留会在 12 小时后清理，也可用 `tools/rescue_segments.py` 直接编码成 mp4。
+- **Output Mode（输出模式）默认 `video`**：每段解码后立刻编码成 mp4 并落盘，最后拼接输出
+  `Final Video`（`VIDEO`），峰值内存与总时长无关，合并阶段不会 OOM。
+  改选 `frames` 才会合并成整批 `IMAGE`（`Merged Frames`），此时成片必须整片驻留内存
+  （`H3_MERGED_FP16=1` 可让它以 float16 驻留，内存减半），超长/高分辨率建议留 `video`。
+  换模式后记得把 `SaveVideo` / 下游节点接到对应输出口：`frames` 模式下 `Final Video` 为 `None`。
+- 两种暂存都放在不会被启动清理的 `user/` 下：`frames` 用
+  `ComfyUI/user/minimax_h3_finite_segments/<运行编号>/`（`H3_SEGMENT_STORE_DIR` 可改盘），
+  `video` 用 `ComfyUI/user/minimax_h3_segment_videos/<运行编号>/`（`H3_SEGMENT_VIDEO_DIR`）。
+  完成后自动删除；异常中断的残留过时清理，也可用 `tools/rescue_segments.py` 直接拼成 mp4。
 - “末段 sampled latent”只代表最后一段完整 AV latent，并非整条视频的合并 latent。
 
 提示词格式请参考[循环分段提示词 Agent 规范](MiniMax_H3_循环分段提示词_Agent规范.md)。

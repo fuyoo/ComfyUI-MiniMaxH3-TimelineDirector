@@ -375,17 +375,16 @@ def _prepare_finite_plan(
     }
 
 
-def _warn_batch_budget(finite, frames: int) -> None:
-    """Report up front when the finished batch will not fit in host memory.
+def _batch_budget(finite, frames: int):
+    """Size the assembled batch, or return None when it cannot be estimated.
 
-    Assembly is a single allocation after the last segment has been sampled, so
-    an oversized plan otherwise fails only at the very end of a long render.
-    Nothing is blocked here: the spill survives a refused merge, and
-    ``tools/rescue_segments.py`` can encode it without re-sampling.
+    The result is ``(need_fp32, need_fp16, limit, available)``: what assembly
+    costs in the two candidate dtypes, how much host memory it may take, and
+    how much is free.
     """
 
     if int(frames) < 1:
-        return
+        return None
     plans = finite.get("segment_plans")
     # Read the frame size straight off the first compiled plan: deep-copying it
     # through _finite_plan_for_segment would cost a full plan clone just to
@@ -395,13 +394,62 @@ def _warn_batch_budget(finite, frames: int) -> None:
         plan = _finite_plan_for_segment(finite, 1)
     width, height = int(plan.get("width") or 0), int(plan.get("height") or 0)
     if width < 1 or height < 1:
-        return
+        return None
     available = segment_store._available_bytes()
     if not available:
-        return
-    limit = int(available * 0.8)
+        return None
     need32 = segment_store.batch_bytes(int(frames), (height, width, 3), torch.float32)
-    need16 = need32 // 2
+    return need32, need32 // 2, int(available * 0.8), available
+
+
+def _frames_fit(finite, frames: int) -> bool:
+    """Whether the merged IMAGE batch can be held in host memory.
+
+    Unknown frame sizes and unreadable memory figures count as "fits", so the
+    automatic output mode only switches away from frames when the numbers say
+    the assembly really would be refused.
+    """
+
+    budget = _batch_budget(finite, frames)
+    if budget is None:
+        return True
+    need32, need16, limit, _ = budget
+    required = need16 if segment_store._merged_dtype() == torch.float16 else need32
+    return required <= limit
+
+
+def _planned_batch_frames(finite) -> int:
+    """Frames the plan will assemble, for plans that do not carry an explicit cap."""
+
+    target = int(finite.get("target_output_frames") or 0)
+    if target:
+        return target
+    lengths = finite.get("segment_lengths") or [int(finite.get("length") or 0)] * int(finite["segment_count"])
+    overlaps = finite.get("segment_overlaps") or [int(finite.get("overlap_frames") or 0)] * int(finite["segment_count"])
+    total = 0
+    for index, length in enumerate(lengths):
+        total += _segment_trimmed_frames(length, overlaps[index], index)
+    return total
+
+
+def _warn_batch_budget(finite, frames: int) -> None:
+    """Report up front when the finished batch will not fit in host memory.
+
+    Assembly is a single allocation after the last segment has been sampled, so
+    an oversized plan otherwise fails only at the very end of a long render.
+    Nothing is blocked here: the spill survives a refused merge, and
+    ``tools/rescue_segments.py`` can encode it without re-sampling.
+    """
+
+    budget = _batch_budget(finite, frames)
+    if budget is None:
+        return
+    need32, need16, limit, available = budget
+    plans = finite.get("segment_plans")
+    plan = plans[0] if isinstance(plans, list) and plans else None
+    if not isinstance(plan, dict):
+        plan = _finite_plan_for_segment(finite, 1)
+    width, height = int(plan.get("width") or 0), int(plan.get("height") or 0)
     if need32 <= limit:
         return
     if need16 <= limit:
@@ -415,8 +463,8 @@ def _warn_batch_budget(finite, frames: int) -> None:
         f"[MiniMax H3] WARNING: {frames} frames at {width}x{height} need {need32 / 2**30:.0f} GiB "
         f"as float32 or {need16 / 2**30:.0f} GiB as float16, but only "
         f"{available / 2**30:.0f} GiB is free. Assembly will refuse rather than be OOM-killed; the "
-        "spilled segments can then be encoded with tools/rescue_segments.py, or render this plan "
-        "with MiniMax H3 Low-Memory Segment Video Sampler."
+        "spilled segments can then be encoded with tools/rescue_segments.py. Set Output Mode to "
+        "video to avoid the single-allocation merge entirely."
     )
 
 
@@ -1552,7 +1600,8 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
             category="MiniMax H3/Long Video",
             description=(
                 "Expand a finite plan into a standard acyclic sampling graph. Sampler and scheduler remain "
-                "external; no Loop, Loop Variable, or Close Loop nodes are required."
+                "external; no Loop, Loop Variable, or Close Loop nodes are required. Output Mode decides "
+                "whether the segments are merged into one IMAGE batch or encoded one at a time into a VIDEO."
             ),
             enable_expand=True,
             inputs=[
@@ -1566,19 +1615,31 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                 io.Int.Input("seed", default=0, min=0, max=0xFFFFFFFFFFFFFFFF, control_after_generate=True),
                 io.Boolean.Input("continue_audio_latent", display_name="Continue Audio Latent", default=True),
                 io.Combo.Input("ref_image_size", options=["match", "max"], default="match"),
+                io.Combo.Input(
+                    "output_mode",
+                    options=["video", "auto", "frames"],
+                    default="video",
+                    tooltip=(
+                        "video: encode each segment to mp4 and join them as VIDEO (Final Video). "
+                        "Peak memory stays flat, so assembly cannot be OOM-killed. "
+                        "auto: merge frames when the finished batch fits in host memory. "
+                        "frames: always merge into one IMAGE batch (Merged Frames)."
+                    ),
+                ),
             ],
             outputs=[
                 io.Latent.Output(display_name="Last Sampled Latent"),
                 io.Image.Output(display_name="Merged Frames"),
                 io.Audio.Output(display_name="Merged Audio"),
                 io.String.Output(display_name="Sampling Status"),
+                io.Video.Output(display_name="Final Video"),
             ],
         )
 
     @classmethod
     def execute(
         cls, model, clip, vae, audio_vae, finite_plan, sampler, sigmas, seed,
-        continue_audio_latent, ref_image_size="match",
+        continue_audio_latent, ref_image_size="match", output_mode="video",
     ):
         finite = _require_finite_plan(finite_plan)
         graph = GraphBuilder()
@@ -1592,11 +1653,6 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
         muted_video_audio = _finite_video_audio_muted(finite)
         fixed_audio = locked_audio is not None or muted_video_audio
         soft_audio = bool(continue_audio_latent) and not fixed_audio
-        # Decoded segments live outside the graph. Chaining them through
-        # `torch.cat` kept every intermediate merged batch cached until the
-        # prompt ended, so host memory grew quadratically with the segment count
-        # and peaked on the last window.
-        store_key = segment_store.create()
         segment_lengths = finite.get("segment_lengths") or [int(finite.get("length") or 0)] * int(finite["segment_count"])
         segment_overlaps = finite.get("segment_overlaps") or [overlap] * int(finite["segment_count"])
         steps = drift_control_step_count(sigmas)
@@ -1614,7 +1670,44 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
         # The source duration caps the assembled batch, so the last window can
         # drop the frame H3 decodes beyond the plan.
         target_output_frames = int(finite.get("target_output_frames") or 0)
-        _warn_batch_budget(finite, target_output_frames)
+
+        # Video mode encodes every segment to mp4 as soon as it is decoded and
+        # joins the files at the end, so peak host memory no longer scales with
+        # the length of the render. It is the default because assembly is the
+        # one step that can be OOM-killed after an hour of sampling; `frames`
+        # stays available for consumers that need the decoded IMAGE batch.
+        mode = str(output_mode or "video").strip().lower()
+        if mode not in ("video", "auto", "frames"):
+            raise ValueError(f"Unknown Output Mode {output_mode!r}; use video, auto or frames")
+        planned_frames = _planned_batch_frames(finite)
+        video_mode = mode == "video" or (mode == "auto" and not _frames_fit(finite, planned_frames))
+        if mode == "auto":
+            budget = _batch_budget(finite, planned_frames)
+            cost = (
+                f"{budget[0] / 2**30:.0f} GiB as float32, {budget[1] / 2**30:.0f} GiB as float16, "
+                f"{budget[3] / 2**30:.0f} GiB free"
+                if budget else "unknown size"
+            )
+            print(
+                f"[MiniMax H3] auto output mode -> {'video' if video_mode else 'frames'} "
+                f"({planned_frames} planned frames; {cost})"
+            )
+        if not video_mode:
+            # Decoded segments live outside the graph. Chaining them through
+            # `torch.cat` kept every intermediate merged batch cached until the
+            # prompt ended, so host memory grew quadratically with the segment
+            # count and peaked on the last window.
+            store_key = segment_store.create()
+            video_state = None
+            _warn_batch_budget(finite, target_output_frames)
+        else:
+            # The mp4 spill never enters the execution cache, so nothing here
+            # holds more than the segment being decoded.
+            store_key = None
+            video_state = graph.node(
+                "MiniMaxH3SegmentVideoInitialize", id="segment_video_initialize",
+                finite_plan=finite, continue_audio_latent=soft_audio,
+            ).out(0)
         frames_remaining = target_output_frames
         last_collected = None
 
@@ -1752,58 +1845,91 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     guider=high_guider.out(0), sampler=sampler, sigmas=refine_sigmas.out(0),
                     latent_image=high_latent,
                 )
-            audio = graph.node(
-                "VAEDecodeAudio", id=f"decode_audio_{number}", samples=sampled.out(0), vae=audio_vae,
-            )
-            collected = graph.node(
-                "MiniMaxH3FiniteSegmentCollect", id=f"collect_{number}",
-                sampled_latent=sampled.out(0), vae=vae, audio=audio.out(0),
-                store_key=store_key, iteration=index, overlap_frames=overlap,
-                trim_audio_head=not soft_audio, frame_budget=max(0, frames_remaining),
-            )
-            segment_progress.register(collected.id, number, segment_total)
-            current_audio = collected.out(2)
-            if merged_audio is None:
-                merged_audio = current_audio
-            else:
-                previous_audio_for_join = merged_audio
-                if soft_audio and overlap > 0:
-                    previous_audio_for_join = graph.node(
-                        "MiniMaxH3FiniteAudioTrimTail", id=f"trim_audio_tail_{number}",
-                        audio=merged_audio, overlap_frames=overlap,
-                    ).out(0)
-                audio_join = graph.node(
-                    "AudioConcat", id=f"join_audio_{number}",
-                    audio1=previous_audio_for_join, audio2=current_audio, direction="after",
+            if video_mode:
+                # Archive stands in for both the audio decode and the frame
+                # store: it decodes the segment once, writes it as mp4 and
+                # carries the accumulated audio plus the last frame in a small
+                # state dict, so no decoded batch survives the iteration.
+                archived = graph.node(
+                    "MiniMaxH3SegmentVideoArchive", id=f"archive_{number}",
+                    finite_plan=finite, state=video_state, sampled_latent=sampled.out(0),
+                    vae=vae, audio_vae=audio_vae, iteration_index=index,
                 )
-                merged_audio = audio_join.out(0)
+                segment_progress.register(archived.id, number, segment_total)
+                video_state = archived.out(0)
+                previous_images = archived.out(1)
+                last_collected = archived
+            else:
+                audio = graph.node(
+                    "VAEDecodeAudio", id=f"decode_audio_{number}", samples=sampled.out(0), vae=audio_vae,
+                )
+                collected = graph.node(
+                    "MiniMaxH3FiniteSegmentCollect", id=f"collect_{number}",
+                    sampled_latent=sampled.out(0), vae=vae, audio=audio.out(0),
+                    store_key=store_key, iteration=index, overlap_frames=overlap,
+                    trim_audio_head=not soft_audio, frame_budget=max(0, frames_remaining),
+                )
+                segment_progress.register(collected.id, number, segment_total)
+                current_audio = collected.out(2)
+                if merged_audio is None:
+                    merged_audio = current_audio
+                else:
+                    previous_audio_for_join = merged_audio
+                    if soft_audio and overlap > 0:
+                        previous_audio_for_join = graph.node(
+                            "MiniMaxH3FiniteAudioTrimTail", id=f"trim_audio_tail_{number}",
+                            audio=merged_audio, overlap_frames=overlap,
+                        ).out(0)
+                    audio_join = graph.node(
+                        "AudioConcat", id=f"join_audio_{number}",
+                        audio1=previous_audio_for_join, audio2=current_audio, direction="after",
+                    )
+                    merged_audio = audio_join.out(0)
+                previous_images = collected.out(1)
+                last_collected = collected
             frames_remaining -= _segment_trimmed_frames(
                 segment_lengths[index], segment_overlaps[index], index,
             )
             previous_latent = sampled_low.out(0) if two_stage is not None else sampled.out(0)
             previous_high_latent = sampled.out(0) if two_stage is not None else None
-            previous_images = collected.out(1)
-            last_collected = collected
             last_sampled = sampled.out(0)
 
-        assembled = graph.node(
-            "MiniMaxH3FiniteSegmentCombine", id="assemble_segment_frames",
-            store_key=store_key, last_frame=last_collected.out(1),
-            audio=merged_audio, frame_count=target_output_frames,
-        )
-        segment_progress.register(assembled.id, segment_total, segment_total)
-        merged_images, merged_audio = assembled.out(0), assembled.out(1)
+        video_note = ""
+        if video_mode:
+            output = graph.node(
+                "MiniMaxH3SegmentVideoOutput", id="segment_video_output", state=video_state,
+            )
+            segment_progress.register(output.id, segment_total, segment_total)
+            last_sampled, final_video = output.out(0), output.out(1)
+            merged_audio = output.out(2)
+            # Merged Frames stays a valid IMAGE so a preview node still works;
+            # it is the last frame of the render rather than the whole timeline.
+            merged_images = previous_images
+            video_note = (
+                " Output Mode is video: each segment was decoded and encoded to mp4 as soon as it was "
+                "sampled and the files were joined afterwards, so peak host memory did not grow with the "
+                "total length. Merged Frames carries only the final frame - connect Final Video to SaveVideo."
+            )
+        else:
+            final_video = None
+            assembled = graph.node(
+                "MiniMaxH3FiniteSegmentCombine", id="assemble_segment_frames",
+                store_key=store_key, last_frame=last_collected.out(1),
+                audio=merged_audio, frame_count=target_output_frames,
+            )
+            segment_progress.register(assembled.id, segment_total, segment_total)
+            merged_images, merged_audio = assembled.out(0), assembled.out(1)
 
-        if locked_audio is not None:
-            merged_audio = graph.node(
-                "MiniMaxH3LockedAudioMaster", id="locked_audio_master",
-                finite_plan=finite,
-            ).out(0)
-        elif muted_video_audio:
-            merged_audio = graph.node(
-                "MiniMaxH3SilentAudioMaster", id="silent_audio_master",
-                finite_plan=finite,
-            ).out(0)
+            if locked_audio is not None:
+                merged_audio = graph.node(
+                    "MiniMaxH3LockedAudioMaster", id="locked_audio_master",
+                    finite_plan=finite,
+                ).out(0)
+            elif muted_video_audio:
+                merged_audio = graph.node(
+                    "MiniMaxH3SilentAudioMaster", id="silent_audio_master",
+                    finite_plan=finite,
+                ).out(0)
 
         locked_video_soundtrack = bool(
             locked_audio is not None
@@ -1860,6 +1986,8 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                 f"audio samples are removed; output is exactly the source-media "
                 f"duration ({target_output_frames} frames)."
             )
+        status += video_note
         return io.NodeOutput(
-            last_sampled, merged_images, merged_audio, status, expand=graph.finalize()
+            last_sampled, merged_images, merged_audio, status, final_video,
+            expand=graph.finalize(),
         )

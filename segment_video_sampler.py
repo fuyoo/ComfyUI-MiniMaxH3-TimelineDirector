@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import gc
+import os
 import shutil
+import tempfile
 import time
 import uuid
 import weakref
@@ -33,11 +35,25 @@ from .minimax_h3_finite_segments import (
 )
 
 
-SPILL_ROOT = "minimax_h3_segment_spill"
+SPILL_ROOT = "minimax_h3_segment_videos"
 
 
 def _spill_root() -> Path:
-    root = Path(folder_paths.get_temp_directory()).resolve() / SPILL_ROOT
+    """Directory that holds one sub-folder per unfinished video-mode render.
+
+    Deliberately *not* ComfyUI's temp directory: every ComfyUI start wipes that
+    whole tree, which is exactly when a crashed render still needs its encoded
+    segments.  ``H3_SEGMENT_VIDEO_DIR`` can move it to a bigger disk.
+    """
+
+    override = os.environ.get("H3_SEGMENT_VIDEO_DIR")
+    if override:
+        root = Path(override).expanduser()
+    else:
+        try:
+            root = Path(folder_paths.get_user_directory()) / SPILL_ROOT
+        except Exception:
+            root = Path(tempfile.gettempdir()) / SPILL_ROOT
     root.mkdir(parents=True, exist_ok=True)
     cutoff = time.time() - 24 * 60 * 60
     for path in root.iterdir():
@@ -51,7 +67,7 @@ def _inside_spill(path: str | Path) -> Path:
     try:
         resolved.relative_to(_spill_root())
     except ValueError as error:
-        raise ValueError("Segment spill path is outside ComfyUI's temporary directory") from error
+        raise ValueError("Segment spill path is outside the segment video directory") from error
     return resolved
 
 
@@ -138,7 +154,13 @@ class MiniMaxH3SegmentVideoArchive(io.ComfyNode):
                 io.Vae.Input("audio_vae"),
                 io.Int.Input("iteration_index", force_input=True),
             ],
-            outputs=[FiniteLoopState.Output()],
+            outputs=[
+                FiniteLoopState.Output(),
+                # Exposed so a caller that needs the seam frame (the finite
+                # sampler feeding the next window's guide) does not have to
+                # reach into the state dict.
+                io.Image.Output(display_name="Last Frame"),
+            ],
         )
 
     @classmethod
@@ -185,6 +207,9 @@ class MiniMaxH3SegmentVideoArchive(io.ComfyNode):
         files = list(state.get("video_files", []))
         files.append(str(path))
         right_overlap = int(overlaps[index + 1]) if index + 1 < len(overlaps) else 0
+        # Copied off the decoded batch's storage: a view would keep the whole
+        # segment alive in the execution cache.
+        last_frame = images[-1:].to(device="cpu", copy=True)
         next_state = dict(state)
         next_state.update(
             next_iteration=index + 1,
@@ -198,7 +223,7 @@ class MiniMaxH3SegmentVideoArchive(io.ComfyNode):
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        return io.NodeOutput(next_state)
+        return io.NodeOutput(next_state, last_frame)
 
 
 class MiniMaxH3SegmentVideoOutput(io.ComfyNode):
@@ -272,8 +297,8 @@ class MiniMaxH3FiniteSegmentVideoSampler(io.ComfyNode):
             display_name="MiniMax H3 Low-Memory Segment Video Sampler",
             category="MiniMax H3/Long Video",
             description=(
-                "Decode and encode one segment at a time in ComfyUI's temporary folder, then join the encoded "
-                "segments as VIDEO. It does not save latent checkpoints or provide segment reruns."
+                "Decode and encode one segment at a time into a staging folder that survives a restart, then join "
+                "the encoded segments as VIDEO. It does not save latent checkpoints or provide segment reruns."
             ),
             enable_expand=True,
             inputs=[

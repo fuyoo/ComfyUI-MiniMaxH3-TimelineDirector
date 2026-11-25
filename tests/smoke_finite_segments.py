@@ -123,7 +123,7 @@ def main():
         model=object(), clip=object(), vae=object(), audio_vae=object(),
         finite_plan=video_finite, sampler=object(),
         sigmas=torch.linspace(1.0, 0.0, 5), seed=100,
-        continue_audio_latent=True, ref_image_size="match",
+        continue_audio_latent=True, ref_image_size="match", output_mode="frames",
     )
     one_pass_video_types = [
         node["class_type"] for node in one_pass_video_output.expand.values()
@@ -140,7 +140,7 @@ def main():
         model=object(), clip=object(), vae=object(), audio_vae=object(),
         finite_plan=video_finite, sampler=object(),
         sigmas=torch.linspace(1.0, 0.0, 5), seed=100,
-        continue_audio_latent=True, ref_image_size="match",
+        continue_audio_latent=True, ref_image_size="match", output_mode="frames",
     )
     muted_types = [node["class_type"] for node in muted_output.expand.values()]
     assert "MiniMaxH3SilentAudioSlice" in muted_types
@@ -159,7 +159,7 @@ def main():
         model=object(), clip=object(), vae=object(), audio_vae=object(),
         finite_plan=legacy_finite, sampler=object(),
         sigmas=torch.linspace(1.0, 0.0, 5), seed=100,
-        continue_audio_latent=True, ref_image_size="match",
+        continue_audio_latent=True, ref_image_size="match", output_mode="frames",
     )
     legacy_types = {node["class_type"] for node in legacy_output.expand.values()}
     assert "SamplerCustomAdvanced" in legacy_types
@@ -179,6 +179,15 @@ def main():
     assert "increment_seed" not in sampler_input_ids
     assert "gradient_temporal_mask" not in sampler_input_ids
     assert "continuation_mode" not in sampler_input_ids
+    # One sampler serves both output shapes: the mode decides whether the
+    # segments become one IMAGE batch or a joined VIDEO. Video is the default,
+    # because assembly is the step that can be OOM-killed after sampling.
+    mode_input = next(item for item in sampler_schema.inputs if item.id == "output_mode")
+    assert mode_input.options == ["video", "auto", "frames"], mode_input.options
+    assert mode_input.default == "video", mode_input.default
+    assert [item.get_io_type() for item in sampler_schema.outputs] == [
+        "LATENT", "IMAGE", "AUDIO", "STRING", "VIDEO",
+    ]
 
     prompts = "\n--- SEGMENT ---\n".join(
         [_prompt("First"), _prompt("Second"), _prompt("Third")]
@@ -197,7 +206,7 @@ def main():
         model=object(), clip=object(), vae=object(), audio_vae=object(),
         finite_plan=finite_plan, sampler=object(),
         sigmas=torch.linspace(1.0, 0.0, 5), seed=100,
-        continue_audio_latent=True, ref_image_size="match",
+        continue_audio_latent=True, ref_image_size="match", output_mode="frames",
     )
     graph = output.expand
     by_type = {}
@@ -245,12 +254,81 @@ def main():
         for node in graph.values()
     )
 
+    # Output Mode video: the same sampling chain, but every segment is encoded
+    # to mp4 as soon as it is decoded and the files are joined as VIDEO, so the
+    # frame store and the whole-timeline merge disappear from the graph.
+    video_output = finite.MiniMaxH3FiniteSegmentSampler.execute(
+        model=object(), clip=object(), vae=object(), audio_vae=object(),
+        finite_plan=finite_plan, sampler=object(),
+        sigmas=torch.linspace(1.0, 0.0, 5), seed=100,
+        continue_audio_latent=True, ref_image_size="match", output_mode="video",
+    )
+    video_types = [node["class_type"] for node in video_output.expand.values()]
+    assert video_types.count("MiniMaxH3SegmentVideoInitialize") == 1
+    assert video_types.count("MiniMaxH3SegmentVideoArchive") == 3
+    assert video_types.count("MiniMaxH3SegmentVideoOutput") == 1
+    assert video_types.count("SamplerCustomAdvanced") == 3
+    assert "MiniMaxH3FiniteSegmentCollect" not in video_types
+    assert "MiniMaxH3FiniteSegmentCombine" not in video_types
+    assert "VAEDecodeAudio" not in video_types
+    assert "MiniMaxH3LockedAudioMaster" not in video_types
+    assert video_output[4] is not None, "Final Video must carry the joined VIDEO"
+    assert "Output Mode is video" in video_output[3]
+    # The archive nodes form a state chain: the first one starts from the
+    # initialize node, and each later one reads the state of its predecessor.
+    graph_types = {
+        node_id: node["class_type"] for node_id, node in video_output.expand.items()
+    }
+    archived_nodes = [
+        node_id for node_id, kind in graph_types.items()
+        if kind == "MiniMaxH3SegmentVideoArchive"
+    ]
+    predecessors = [
+        video_output.expand[node_id]["inputs"]["state"][0] for node_id in archived_nodes
+    ]
+    assert len(set(predecessors)) == 3
+    assert sorted(graph_types[item] for item in predecessors) == [
+        "MiniMaxH3SegmentVideoArchive", "MiniMaxH3SegmentVideoArchive",
+        "MiniMaxH3SegmentVideoInitialize",
+    ]
+    final_state = video_output.expand[
+        next(node_id for node_id, kind in graph_types.items()
+             if kind == "MiniMaxH3SegmentVideoOutput")
+    ]["inputs"]["state"][0]
+    assert graph_types[final_state] == "MiniMaxH3SegmentVideoArchive"
+
+    # `auto` keeps merging frames whenever the finished batch fits, so an
+    # untouched workflow behaves exactly as before.
+    auto_output = finite.MiniMaxH3FiniteSegmentSampler.execute(
+        model=object(), clip=object(), vae=object(), audio_vae=object(),
+        finite_plan=finite_plan, sampler=object(),
+        sigmas=torch.linspace(1.0, 0.0, 5), seed=100,
+        continue_audio_latent=True, ref_image_size="match", output_mode="auto",
+    )
+    auto_types = [node["class_type"] for node in auto_output.expand.values()]
+    assert "MiniMaxH3FiniteSegmentCombine" in auto_types
+    assert auto_output[4] is None
+    # Omitting the mode must take the video road, because it is the default.
+    default_output = finite.MiniMaxH3FiniteSegmentSampler.execute(
+        model=object(), clip=object(), vae=object(), audio_vae=object(),
+        finite_plan=finite_plan, sampler=object(),
+        sigmas=torch.linspace(1.0, 0.0, 5), seed=100,
+        continue_audio_latent=True, ref_image_size="match",
+    )
+    default_types = [node["class_type"] for node in default_output.expand.values()]
+    assert "MiniMaxH3SegmentVideoOutput" in default_types
+    assert "MiniMaxH3FiniteSegmentCombine" not in default_types
+    # A plan whose merged batch cannot fit must fall over to video on its own.
+    assert finite._frames_fit(finite_plan, 117) is True
+    huge_plan = dict(finite_plan, segment_plans=[{"width": 3840, "height": 2160}])
+    assert finite._frames_fit(huge_plan, 400_000) is False
+
     for steps in (8, 20):
         drift_output = finite.MiniMaxH3FiniteSegmentSampler.execute(
             model=object(), clip=object(), vae=object(), audio_vae=object(),
             finite_plan=finite_plan, sampler=object(),
             sigmas=torch.linspace(1.0, 0.0, steps + 1),
-            seed=100, continue_audio_latent=True, ref_image_size="match",
+            seed=100, continue_audio_latent=True, ref_image_size="match", output_mode="frames",
         )
         drift_continuations = [
             node["inputs"] for node in drift_output.expand.values()
@@ -280,7 +358,7 @@ def main():
         model=object(), clip=object(), vae=object(), audio_vae=object(),
         finite_plan=short_planned[0], sampler=object(),
         sigmas=torch.linspace(1.0, 0.0, 5), seed=100,
-        continue_audio_latent=True, ref_image_size="match",
+        continue_audio_latent=True, ref_image_size="match", output_mode="frames",
     )
     assert "Drift-Control AV 22-frame" in short_output[3]
     assert all(

@@ -15,6 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 
 ### Added
 
+- Add an `Output Mode` switch to the finite segment sampler. `video` (the new default) encodes each segment to mp4 as soon as it is decoded and joins the files, so peak host memory no longer scales with the render length and assembly cannot be OOM-killed; `frames` keeps the previous single `IMAGE` batch for downstream processing, and `auto` picks `video` only when the merged batch would be refused. The node gained a fifth `VIDEO` output, and the all-in-one example workflow now wires `Final Video` straight into `SaveVideo`.
+- The video-mode staging folder also moved out of `temp/` to `user/minimax_h3_segment_videos`, for the same reason as the frame spill: ComfyUI wipes `temp/` on every start, which is when a crashed render needs its encoded segments. `H3_SEGMENT_VIDEO_DIR` can move it to a larger disk.
+- `tools/rescue_segments.py` now recognises both spill shapes: `segment_*.mp4` is joined with a stream copy (no re-encode, no memory), `segment_*.pt` is still encoded one segment at a time.
 - Add `tools/rescue_segments.py`, which encodes a spilled segment directory straight to mp4 one segment at a time, so a render that cannot be assembled in RAM still yields a finished (silent) file without re-sampling.
 - Add `segment_store.adopt()` so a fresh process can re-register a spill directory left behind by a crash, when the run key only ever existed in the dead process.
 - Move the segment spill from `temp/minimax_h3_finite_segments` to `user/minimax_h3_finite_segments`. Every ComfyUI start `shutil.rmtree`s the entire temp tree, which deleted exactly the frames a crashed render needed; `H3_SEGMENT_STORE_DIR` can point the spill at a larger disk.
