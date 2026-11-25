@@ -7,7 +7,7 @@
 每段解码完成后立刻落盘，不进 ComfyUI 的执行缓存：
 
 ```
-ComfyUI/temp/minimax_h3_finite_segments/<run_key>/segment_0000.pt
+ComfyUI/user/minimax_h3_finite_segments/<run_key>/segment_0000.pt
                                                  segment_0001.pt
                                                  ...
 ```
@@ -19,6 +19,10 @@ ComfyUI/temp/minimax_h3_finite_segments/<run_key>/segment_0000.pt
 - 崩溃残留的目录会在 **12 小时**后、且下一次新任务启动时被清理；`_MAX_RUNS` 只约束活着的 run
 
 体积估算：720p × 3 通道 × float16 ≈ **每帧 5.6 MB**。477 秒（11446 帧）约 61 GB。
+
+> **为什么不放在 `temp/`**：ComfyUI 每次启动都会整个 `shutil.rmtree` 掉 temp 目录
+> （`app.assets.lifecycle.cleanup_temp_filesystem`），而崩溃后重启服务恰恰是最需要这些分段的时刻。
+> 暂存因此放在不会被清理的 `user/` 下；`H3_SEGMENT_STORE_DIR` 可以把它指向更大的磁盘。
 
 ## 二、为什么合并会崩
 
@@ -60,7 +64,7 @@ ComfyUI/temp/minimax_h3_finite_segments/<run_key>/segment_0000.pt
 
 ```bash
 python tools/rescue_segments.py \
-  /home/fuyoo/ComfyUI/temp/minimax_h3_finite_segments/<run_key> \
+  /home/fuyoo/ComfyUI/user/minimax_h3_finite_segments/<run_key> \
   /home/fuyoo/ComfyUI/output/video/rescue.mp4
 ```
 

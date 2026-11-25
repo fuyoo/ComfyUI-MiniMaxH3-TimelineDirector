@@ -32,7 +32,7 @@
 - 不包含磁盘片段缓存、选择性单段重跑或按媒体总时长自动切片。
 - 合并画面在保存前仍需要完整驻留内存（1 份成片），因此超长或高分辨率成片请改用低内存版本；
   分段的中间结果已改为落盘暂存，不再逐段叠加。设置 `H3_MERGED_FP16=1` 可让成片帧以 float16 驻留（内存减半）。
-- 磁盘暂存使用 `ComfyUI/temp/minimax_h3_finite_segments/<运行编号>/`，拼合完成后自动删除；异常中断的残留会在 12 小时后清理。
+- 磁盘暂存使用 `ComfyUI/user/minimax_h3_finite_segments/<运行编号>/`（`H3_SEGMENT_STORE_DIR` 可改到大容量磁盘），拼合完成后自动删除；异常中断的残留会在 12 小时后清理，也可用 `tools/rescue_segments.py` 直接编码成 mp4。
 - “末段 sampled latent”只代表最后一段完整 AV latent，并非整条视频的合并 latent。
 
 提示词格式请参考[循环分段提示词 Agent 规范](MiniMax_H3_循环分段提示词_Agent规范.md)。

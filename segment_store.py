@@ -9,7 +9,7 @@ alone held the whole video.  On a 1280x720 plan that is ~11 MB per frame, so a
 four-segment 736-frame render peaked at ~36 GB and longer plans ran the machine
 out of memory long before the last segment finished.
 
-Segments are now decoded one at a time, trimmed, written to ComfyUI's temporary
+Segments are now decoded one at a time, trimmed, written under the ComfyUI user
 directory (float16, so the spill is half the size of the live frames), and
 merged once at the very end into a single preallocated batch.  Peak host memory
 drops from quadratic to roughly one copy of the finished video plus one segment.
@@ -62,14 +62,33 @@ def _merged_dtype() -> torch.dtype:
 
 
 def _spill_root() -> Path | None:
-    try:
-        import folder_paths
+    """Directory that holds one sub-folder per unfinished run.
 
-        base = Path(folder_paths.get_temp_directory())
-    except Exception:
-        base = Path(tempfile.gettempdir())
+    Deliberately *not* ComfyUI's temp directory: every ComfyUI start wipes that
+    whole tree (``app.assets.lifecycle.cleanup_temp_filesystem`` runs
+    ``shutil.rmtree``), which is exactly the moment a crashed render needs its
+    spill to still be there for recovery.  The user directory survives
+    restarts; ``H3_SEGMENT_STORE_DIR`` can move it to a bigger disk.
+    """
+
+    override = os.environ.get("H3_SEGMENT_STORE_DIR")
+    if override:
+        root = Path(override).expanduser()
+    else:
+        try:
+            import folder_paths
+
+            root = Path(folder_paths.get_user_directory()) / SPILL_ROOT
+        except Exception:
+            root = None
+        if root is None:
+            try:
+                import folder_paths
+
+                root = Path(folder_paths.get_temp_directory()) / SPILL_ROOT
+            except Exception:
+                root = Path(tempfile.gettempdir()) / SPILL_ROOT
     try:
-        root = base / SPILL_ROOT
         root.mkdir(parents=True, exist_ok=True)
         return root
     except OSError:

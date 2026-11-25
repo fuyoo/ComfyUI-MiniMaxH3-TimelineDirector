@@ -8,11 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 
 ### Fixed
 
+- Assembling the finished video is a single allocation, so a plan whose finished batch exceeded host RAM was answered by the OOM reaper *after* the last segment had already been sampled - no exception, no message, and a run key that died with the process. `merge_images` now sizes the batch first: it assembles as float16 when only that fits, and otherwise raises a `MemoryError` that leaves the spill on disk and names the rescue command. A 11446-frame 1280x736 plan needs 129 GiB as float32 and 64 GiB as float16, which is what a 94 GiB host was being asked for.
+- The sampler reports that frame budget before the first segment, instead of letting the operator find out at the end of a long render.
 - The first GEN window can be dragged. It had no predecessor, so the chain editor forced its start frame back to zero and a single-window plan could not be moved at all. Dragging it now slides the whole plan along the timeline, the backend accepts a first window that starts after zero (reference clips are sampled from that offset), and the render still contains only the plan's own frames instead of prefixing the empty gap. Trimming the head keeps the seam shared with the next window and quantizes the length to 5 + 17*n, so the chain below cannot overtake the new start.
 - A press anywhere inside a GEN window now grabs that window. The windows are transparent so clips stay clickable, which meant only the 18px label strip could start a drag and a press in the middle moved the playhead instead.
 
 ### Added
 
+- Add `tools/rescue_segments.py`, which encodes a spilled segment directory straight to mp4 one segment at a time, so a render that cannot be assembled in RAM still yields a finished (silent) file without re-sampling.
+- Add `segment_store.adopt()` so a fresh process can re-register a spill directory left behind by a crash, when the run key only ever existed in the dead process.
+- Move the segment spill from `temp/minimax_h3_finite_segments` to `user/minimax_h3_finite_segments`. Every ComfyUI start `shutil.rmtree`s the entire temp tree, which deleted exactly the frames a crashed render needed; `H3_SEGMENT_STORE_DIR` can point the spill at a larger disk.
+- Raise the timeline segment ceiling from 64 to 9999 in both the planner UI and the backend compile step. Each window is sampled and spilled on its own, so the count costs time and disk rather than memory.
 - Add independent per-video reference width and height controls. Values are aligned to H3's 32-pixel grid and flow through reference-video and Guide decoding without changing the generated-video canvas.
 - Add a low-memory finite segment VIDEO sampler that encodes each decoded segment to ComfyUI's temporary directory and joins encoded sources without retaining the full RGB timeline. It saves no latent checkpoints and cleans temporary spill files.
 - Add a matching all-in-one low-memory example workflow that connects the sampler's `VIDEO` output directly to `SaveVideo`.
