@@ -147,7 +147,12 @@ class MiniMaxH3SegmentVideoArchive(io.ComfyNode):
             category="MiniMax H3/Internal",
             is_dev_only=True,
             inputs=[
-                FiniteSegmentPlan.Input("finite_plan"),
+                # The plan already travels inside `state`, which is threaded
+                # from the initialize node.  Repeating it as a per-segment
+                # literal put a full copy of the plan into every archive node,
+                # and ComfyUI's input-signature cache key then hashed the plan
+                # once per segment per ancestor - quadratic in the segment
+                # count, which is what made a 79-window render look frozen.
                 FiniteLoopState.Input("state"),
                 io.Latent.Input("sampled_latent"),
                 io.Vae.Input("vae"),
@@ -164,8 +169,8 @@ class MiniMaxH3SegmentVideoArchive(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, finite_plan, state, sampled_latent, vae, audio_vae, iteration_index):
-        finite = _require_finite_plan(finite_plan)
+    def execute(cls, state, sampled_latent, vae, audio_vae, iteration_index):
+        finite = _require_finite_plan(state.get("finite_plan"))
         index = int(iteration_index)
         if int(state.get("next_iteration", -1)) != index:
             raise ValueError("Temporary segment-video state is out of sequence")
@@ -355,7 +360,7 @@ class MiniMaxH3FiniteSegmentVideoSampler(io.ComfyNode):
                 latent_image=prepared.out(1),
             )
             archived = graph.node(
-                "MiniMaxH3SegmentVideoArchive", id=f"video_archive_{number}", finite_plan=finite,
+                "MiniMaxH3SegmentVideoArchive", id=f"video_archive_{number}",
                 state=state, sampled_latent=sampled.out(0), vae=vae, audio_vae=audio_vae,
                 iteration_index=index,
             )

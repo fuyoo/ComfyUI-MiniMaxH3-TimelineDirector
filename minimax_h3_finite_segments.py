@@ -1881,7 +1881,7 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                 # state dict, so no decoded batch survives the iteration.
                 archived = graph.node(
                     "MiniMaxH3SegmentVideoArchive", id=f"archive_{number}",
-                    finite_plan=finite, state=video_state, sampled_latent=sampled.out(0),
+                    state=video_state, sampled_latent=sampled.out(0),
                     vae=vae, audio_vae=audio_vae, iteration_index=index,
                 )
                 segment_progress.register(archived.id, number, segment_total)
