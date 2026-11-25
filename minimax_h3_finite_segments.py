@@ -739,6 +739,13 @@ class MiniMaxH3FiniteLatentContinuation(io.ComfyNode):
                 io.Image.Input("previous_images", optional=True),
                 io.Vae.Input("vae", optional=True),
                 io.Vae.Input("audio_vae", optional=True),
+                # Video mode threads the archive state through here. The latent
+                # alone does not order the graph: ComfyUI is free to run the
+                # whole sampling chain first and leave the decode-and-encode
+                # chain for the end, which loses every finished segment if the
+                # render dies late. Depending on the previous archive's state
+                # forces one segment to be written before the next one starts.
+                FiniteLoopState.Input("loop_state", optional=True),
             ],
             outputs=[
                 io.Conditioning.Output(display_name="positive"),
@@ -753,11 +760,26 @@ class MiniMaxH3FiniteLatentContinuation(io.ComfyNode):
     def execute(
         cls, positive, target_latent, iteration, overlap_frames,
         continue_audio_latent, model, sigmas, previous_latent=None,
-        previous_images=None, vae=None, audio_vae=None, unique_id=None,
+        previous_images=None, vae=None, audio_vae=None, loop_state=None,
+        unique_id=None,
     ):
         # This is the last plugin node before the segment's sampler, so it is
         # the only place that can announce which window is being denoised.
         segment_progress.report_node(cls, "sampling", unique_id)
+        if loop_state is not None:
+            # The wire exists for ordering, but it also guarantees the carried
+            # state belongs to the segment that just finished.
+            if not isinstance(loop_state, dict):
+                raise ValueError("Finite loop state must come from the segment chain")
+            if int(loop_state.get("next_iteration", -1)) != int(iteration):
+                raise ValueError(
+                    f"Segment {int(iteration) + 1} received loop state for segment "
+                    f"{int(loop_state.get('next_iteration', -1)) + 1}"
+                )
+            if previous_latent is None:
+                previous_latent = loop_state.get("previous_latent")
+            if previous_images is None:
+                previous_images = loop_state.get("previous_images")
         if int(overlap_frames) == 0:
             # Touching windows are independent: no video or audio continuation.
             return io.NodeOutput(positive, target_latent, 0, model)
@@ -1736,6 +1758,10 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     continuation_inputs["previous_latent"] = previous_latent
                     if overlap == 1:
                         continuation_inputs.update(previous_images=previous_images, vae=vae, audio_vae=audio_vae)
+                if video_mode:
+                    # Ordering edge: segment N cannot be sampled until segment
+                    # N-1 has been decoded, encoded and written.
+                    continuation_inputs["loop_state"] = video_state
                 continuation = graph.node(
                     "MiniMaxH3FiniteLatentContinuation", id=f"continue_{number}",
                     **continuation_inputs,
@@ -1779,6 +1805,9 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
                     low_inputs["previous_latent"] = previous_latent
                     if overlap == 1:
                         low_inputs.update(previous_images=previous_images, vae=vae, audio_vae=audio_vae)
+                if video_mode:
+                    # Same ordering edge as the single-pass path.
+                    low_inputs["loop_state"] = video_state
                 low_continuation = graph.node(
                     "MiniMaxH3FiniteLatentContinuation", id=f"continue_low_{number}",
                     **low_inputs,
