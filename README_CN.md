@@ -17,7 +17,8 @@
 
 [下载全功能合一工作流](example_workflows/MiniMaxH3全功能合一完全体导演台工作流.json) ·
 [使用说明](docs/FINITE_SEGMENT_EXPANSION_CN.md) ·
-[分段提示词 Agent 规范](docs/MiniMax_H3_循环分段提示词_Agent规范.md)
+[分段提示词 Agent 规范](docs/MiniMax_H3_循环分段提示词_Agent规范.md) ·
+[分段暂存与内存/崩溃救援](docs/SEGMENT_STORE_MEMORY_CN.md)
 
 [![轻量级无限时长工作流](https://github.com/Songssx/ComfyUI-MiniMaxH3-TimelineDirector/releases/download/v0.6.0/infinite-workflow.webp)](example_workflows/MiniMaxH3全功能合一完全体导演台工作流.json)
 
