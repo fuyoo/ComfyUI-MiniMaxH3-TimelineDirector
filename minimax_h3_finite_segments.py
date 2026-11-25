@@ -42,6 +42,11 @@ from .minimax_h3_timeline_director import (
 )
 
 H3_FPS = 24
+# The number of windows is a planning choice, not a hardware limit: every
+# segment is sampled and spilled on its own, so the count only costs time and
+# disk.  The old 64 cap was arbitrary; keep a ceiling that still keeps the
+# planner JSON and the timeline DOM sane.
+MAX_SEGMENTS = 9999
 FiniteSegmentPlan = io.Custom("MINIMAX_H3_FINITE_SEGMENT_PLAN")
 FiniteLoopState = io.Custom("MINIMAX_H3_FINITE_LOOP_STATE")
 
@@ -370,6 +375,51 @@ def _prepare_finite_plan(
     }
 
 
+def _warn_batch_budget(finite, frames: int) -> None:
+    """Report up front when the finished batch will not fit in host memory.
+
+    Assembly is a single allocation after the last segment has been sampled, so
+    an oversized plan otherwise fails only at the very end of a long render.
+    Nothing is blocked here: the spill survives a refused merge, and
+    ``tools/rescue_segments.py`` can encode it without re-sampling.
+    """
+
+    if int(frames) < 1:
+        return
+    plans = finite.get("segment_plans")
+    # Read the frame size straight off the first compiled plan: deep-copying it
+    # through _finite_plan_for_segment would cost a full plan clone just to
+    # print a warning.
+    plan = plans[0] if isinstance(plans, list) and plans else None
+    if not isinstance(plan, dict):
+        plan = _finite_plan_for_segment(finite, 1)
+    width, height = int(plan.get("width") or 0), int(plan.get("height") or 0)
+    if width < 1 or height < 1:
+        return
+    available = segment_store._available_bytes()
+    if not available:
+        return
+    limit = int(available * 0.8)
+    need32 = segment_store.batch_bytes(int(frames), (height, width, 3), torch.float32)
+    need16 = need32 // 2
+    if need32 <= limit:
+        return
+    if need16 <= limit:
+        print(
+            f"[MiniMax H3] {frames} frames at {width}x{height} do not fit as float32 "
+            f"({need32 / 2**30:.0f} GiB, {available / 2**30:.0f} GiB free); assembling as float16 "
+            f"({need16 / 2**30:.0f} GiB)"
+        )
+        return
+    print(
+        f"[MiniMax H3] WARNING: {frames} frames at {width}x{height} need {need32 / 2**30:.0f} GiB "
+        f"as float32 or {need16 / 2**30:.0f} GiB as float16, but only "
+        f"{available / 2**30:.0f} GiB is free. Assembly will refuse rather than be OOM-killed; the "
+        "spilled segments can then be encoded with tools/rescue_segments.py, or render this plan "
+        "with MiniMax H3 Low-Memory Segment Video Sampler."
+    )
+
+
 def _prepare_timeline_segments(source):
     """Compile the planner's frame windows without changing their visible geometry."""
     source = _require_timeline_plan(source)
@@ -402,7 +452,7 @@ def _prepare_timeline_segments(source):
             **_two_stage_fields(source["timeline"]),
         }
 
-    if config.get("mode") != "timeline" or not 1 <= count <= 64:
+    if config.get("mode") != "timeline" or not 1 <= count <= MAX_SEGMENTS:
         raise ValueError("Click Update segments in the Material Planner before generating")
     if len(segments) != count:
         raise ValueError("The segment count does not match the timeline windows")
@@ -586,7 +636,7 @@ class MiniMaxH3FiniteSegmentExpansion(io.ComfyNode):
             inputs=[
                 TimelinePlan.Input("plan", display_name="Material Plan"),
                 io.String.Input("segment_prompts", multiline=True),
-                io.Int.Input("segment_count", display_name="Segment Count", default=3, min=1, max=12),
+                io.Int.Input("segment_count", display_name="Segment Count", default=3, min=1, max=MAX_SEGMENTS),
                 io.Int.Input(
                     "overlap_frames", display_name="Overlap Frames", default=22,
                     min=1, max=362, tooltip="Rounded down to a valid 1 or 5/22/39/56… frame count.",
@@ -1564,6 +1614,7 @@ class MiniMaxH3FiniteSegmentSampler(io.ComfyNode):
         # The source duration caps the assembled batch, so the last window can
         # drop the frame H3 decodes beyond the plan.
         target_output_frames = int(finite.get("target_output_frames") or 0)
+        _warn_batch_budget(finite, target_output_frames)
         frames_remaining = target_output_frames
         last_collected = None
 

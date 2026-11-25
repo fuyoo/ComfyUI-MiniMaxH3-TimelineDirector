@@ -287,6 +287,10 @@ function installStyles() {
 const uid = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const num = (value, fallback = 0) => Number.isFinite(Number(value)) ? Number(value) : fallback;
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+// Segment count is a planning decision: every window is sampled and spilled on
+// its own, so it costs time and disk rather than memory.  The old 64 ceiling
+// was arbitrary; keep one that still protects the timeline DOM and the JSON.
+const MAX_SEGMENTS = 9999;
 const alignReferenceDimension = (value, fallback = 32) => clamp(Math.round(num(value, fallback) / 32) * 32, 32, 16384);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
@@ -400,7 +404,7 @@ function normalizeState(raw) {
   const imageIds=new Set(base.images.map(a=>String(a.id))),audioIds=new Set(base.audios.map(a=>String(a.id)));
   const rawConfig=raw.segmentConfig&&typeof raw.segmentConfig==="object"?raw.segmentConfig:{};
   const rawCount=Math.floor(num(rawConfig.count,0));
-  const count=clamp(rawCount,1,64);
+  const count=clamp(rawCount,1,MAX_SEGMENTS);
   const sourceSegments=Array.isArray(rawConfig.segments)?rawConfig.segments:[];
   const migratedFromUnsegmented=rawCount<1;
   const defaultWindows=createWindows([],count,base.selection.duration*24);
@@ -624,7 +628,7 @@ class TimelineDirectorUI {
         <label class="m3td-field">${esc(tr("zoom"))} <input data-field="zoom" type="range" min="24" max="180" step="4"></label>
         <button class="m3td-btn" data-action="fit">${esc(tr("fitAll"))}</button>
         <button class="m3td-btn" data-action="fitGap">${esc(tr("matchNearestGap"))}</button>
-        <label class="m3td-field">${esc(tr("materialSegments"))} <input data-field="segmentCount" type="number" min="1" max="64" step="1"></label>
+        <label class="m3td-field">${esc(tr("materialSegments"))} <input data-field="segmentCount" type="number" min="1" max="9999" step="1"></label>
         <button class="m3td-btn" data-action="applySegments">${esc(tr("updateSegments"))}</button>
         ${this.isPlanner?`<label class="m3td-field"><input data-field="secondPass" type="checkbox"> ${esc(tr("secondPass"))}</label>`:""}
         ${this.isPlanner?`<label class="m3td-field">${esc(tr("secondPassModel"))} <select class="m3td-upscaler-select" data-field="secondPassModel">${upscalerOptions}</select></label>`:""}
@@ -723,7 +727,7 @@ class TimelineDirectorUI {
         this.state.selection.duration = Math.max(5/24, num(durInput.value, 5));
         this.sync();
       } else if (event.target === segmentCountInput) {
-        this.segmentCountDraft=clamp(Math.floor(num(segmentCountInput.value,1)),1,64);
+        this.segmentCountDraft=clamp(Math.floor(num(segmentCountInput.value,1)),1,MAX_SEGMENTS);
       } else if (secondPassInput && event.target === secondPassInput) {
         this.state.secondPass=secondPassInput.checked;
         this.sync(false);
@@ -1449,7 +1453,7 @@ class TimelineDirectorUI {
   }
 
   applySegmentCount() {
-    const count=clamp(Math.floor(num(this.segmentCountDraft,1)),1,64);
+    const count=clamp(Math.floor(num(this.segmentCountDraft,1)),1,MAX_SEGMENTS);
     const previous=Array.isArray(this.state.segmentConfig?.segments)?this.state.segmentConfig.segments:[];
     this.state.segmentConfig={count,mode:"timeline",segments:createWindows(previous,count,this.state.selection.duration*24)};
     this.activeSegment=Math.min(this.activeSegment||0,count-1);

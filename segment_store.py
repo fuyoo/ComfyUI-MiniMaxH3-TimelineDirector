@@ -76,6 +76,26 @@ def _spill_root() -> Path | None:
         return None
 
 
+def _available_bytes() -> int:
+    """Host memory that can still be handed out, or 0 when unknown."""
+
+    try:
+        with open("/proc/meminfo", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def batch_bytes(frames: int, shape, dtype: torch.dtype) -> int:
+    size = int(dtype.itemsize)
+    for dim in shape:
+        size *= int(dim)
+    return size * int(frames)
+
+
 def _run(key) -> dict:
     run = _runs.get(str(key))
     if run is None:
@@ -130,6 +150,40 @@ def create() -> str:
             run["directory"] = None
     _runs[key] = run
     return key
+
+
+def adopt(directory) -> str:
+    """Rebuild a run record from a spilled directory left behind by a crash.
+
+    A prompt that dies mid-assembly (OOM kill, cancelled queue) loses the
+    in-process ``_runs`` entry but keeps the ``segment_NNNN.pt`` files, and
+    nothing can reach them again because the key only existed in memory.  This
+    lets a fresh process re-register those files so they can be merged or
+    encoded without re-sampling.
+    """
+
+    path = Path(directory)
+    files = sorted(path.glob("segment_*.pt"))
+    if not files:
+        raise ValueError(f"No spilled segments under {path}")
+    run = {"created": time.time(), "directory": path, "chunks": {}, "frames": 0, "shape": None}
+    for item in files:
+        try:
+            index = int(item.stem.split("_")[1])
+        except (IndexError, ValueError):
+            continue
+        chunk = torch.load(item, map_location="cpu", weights_only=True, mmap=True)
+        if chunk.ndim != 4:
+            raise ValueError(f"{item} is not a [frames, height, width, channels] batch")
+        if run["shape"] is None:
+            run["shape"] = tuple(int(dim) for dim in chunk.shape[1:])
+        run["chunks"][index] = item
+        run["frames"] += int(chunk.shape[0])
+        del chunk
+    if not run["chunks"]:
+        raise ValueError(f"No usable segment files under {path}")
+    _runs[path.name] = run
+    return path.name
 
 
 def _to_cpu_chunk(images: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -197,7 +251,34 @@ def merge_images(key, limit: int = 0) -> torch.Tensor:
     shape = run["shape"]
     if shape is None:
         raise ValueError("The long-video segment store has no frame size")
-    output = torch.empty((total, *shape), dtype=_merged_dtype())
+    dtype = _merged_dtype()
+    # A long plan can exceed host RAM the moment the batch is allocated: 11446
+    # frames of 736x1280x3 float32 is ~129 GB, which the kernel answers with an
+    # OOM kill rather than a Python exception.  Check before allocating and fall
+    # back to half precision (invisible for 8-bit frames) when that fits; if
+    # neither fits, fail loudly instead of dying and taking the spill with us.
+    available = _available_bytes()
+    need = batch_bytes(total, shape, dtype)
+    if available and need > int(available * 0.8):
+        half = batch_bytes(total, shape, torch.float16)
+        if dtype is torch.float32 and half <= int(available * 0.8):
+            dtype = torch.float16
+            print(
+                f"[MiniMax H3] merged batch would need {need / 2**30:.1f} GiB of RAM "
+                f"({available / 2**30:.1f} GiB free); assembling it as float16 "
+                f"({half / 2**30:.1f} GiB) instead"
+            )
+        else:
+            raise MemoryError(
+                f"The finished video needs {need / 2**30:.1f} GiB "
+                f"({'float16' if dtype is torch.float16 else 'float32'}, {total} frames at "
+                f"{shape[0]}x{shape[1]}) but only {available / 2**30:.1f} GiB is available. "
+                "The segments are still on disk under "
+                f"{run.get('directory')}. Encode them without re-sampling with "
+                "`python tools/rescue_segments.py <that directory>`, or render the plan with "
+                "the low-memory VIDEO sampler."
+            )
+    output = torch.empty((total, *shape), dtype=dtype)
     position = 0
     for index in sorted(run["chunks"]):
         if position >= total:

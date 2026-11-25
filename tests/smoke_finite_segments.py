@@ -77,6 +77,29 @@ def main():
     assert offset_finite["segment_overlaps"] == [0, 22]
     assert offset_finite["target_output_frames"] == 410 - 48
 
+    # The window count is a planning decision: each segment is sampled and
+    # spilled on its own, so the backend must accept far more than the old
+    # arbitrary 64-window ceiling.
+    wide_length = 175
+    wide_plan = _plan()
+    wide_plan["timeline"]["segmentConfig"] = {
+        "count": 200, "mode": "timeline",
+        "segments": [
+            {"startFrame": index * wide_length, "endFrame": (index + 1) * wide_length,
+             "prompt": _prompt(f"Wide {index + 1}")}
+            for index in range(200)
+        ],
+    }
+    wide_finite = finite._prepare_timeline_segments(wide_plan)
+    assert wide_finite["segment_count"] == 200, wide_finite["segment_count"]
+    assert wide_finite["target_output_frames"] == 200 * wide_length
+
+    # The pre-flight budget check only reports; it must never raise on a plan
+    # whose finished batch cannot fit in RAM.
+    finite._warn_batch_budget(wide_finite, wide_finite["target_output_frames"])
+    finite._warn_batch_budget(wide_finite, 48)
+    finite._warn_batch_budget({"segment_plans": [{"width": 1280, "height": 736}]}, 0)
+
     # Enabling an embedded reference-video soundtrack turns it into the same
     # zero-denoise/final-master path used by explicit locked audio. Disabling
     # video audio fixes every segment to silence instead of asking H3 for sound.
