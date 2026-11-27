@@ -588,6 +588,20 @@ def _audio_channels(waveform: torch.Tensor, channels: int) -> torch.Tensor:
     return torch.cat([waveform, waveform[:, -1:].repeat(1, channels - current, 1)], dim=1)
 
 
+def _clip_carries_sound(clip: dict[str, Any]) -> bool:
+    """True when an edited video clip may put its own soundtrack into a render.
+
+    A ``boundary`` reference only pins the first and last frame of the range: the
+    editor already marks it ``hasAudio: false`` when it builds the guide pieces,
+    and the mode's own label is "fixed boundary frames only".  Its soundtrack
+    therefore has to stay out of every audio path - it must not be locked into
+    the AV latent, must not mute the plan, and must not be mixed underneath a
+    soundtrack that another clip does provide.
+    """
+
+    return bool(clip.get("file")) and clip.get("referenceMode") != "boundary"
+
+
 def _timeline_video_audio(timeline: dict[str, Any], sample_rate: int = 44100) -> dict[str, Any]:
     """Mix every edited video soundtrack at its timeline position, including gaps."""
 
@@ -599,7 +613,7 @@ def _timeline_video_audio(timeline: dict[str, Any], sample_rate: int = 44100) ->
         start = max(0.0, _float(clip.get("start")))
         duration = max(0.0, _float(clip.get("duration")))
         timeline_samples = max(timeline_samples, int(round((start + duration) * sample_rate)))
-        if not clip.get("hasAudio", True) or duration <= 0:
+        if not _clip_carries_sound(clip) or not clip.get("hasAudio", True) or duration <= 0:
             continue
         audio = _decode_audio(
             _safe_input_path(str(clip["file"])), max(0.0, _float(clip.get("trimStart"))), duration
@@ -872,7 +886,8 @@ def _video_reference_specs(
                 "timeline_end": timeline_piece_start + piece_duration,
                 "source_start": source_start,
                 "duration": piece_duration,
-                "has_audio": audio_enabled and clip.get("hasAudio", True) is not False,
+                "has_audio": audio_enabled and _clip_carries_sound(clip)
+                and clip.get("hasAudio", True) is not False,
                 "reference_width": reference_width,
                 "reference_height": reference_height,
             })

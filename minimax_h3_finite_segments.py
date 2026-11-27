@@ -36,6 +36,7 @@ from .minimax_h3_timeline_director import (
     _timeline_for_prompt_index,
     _apply_h3_guides,
     _audio_mode,
+    _clip_carries_sound,
     _decode_audio,
     _safe_input_path,
     _timeline_video_audio,
@@ -95,7 +96,7 @@ def _video_soundtrack_lock_for_plan(plan) -> dict | None:
         return None
     clips = [
         clip for clip in timeline.get("videoClips", [])
-        if isinstance(clip, dict) and clip.get("file")
+        if isinstance(clip, dict) and _clip_carries_sound(clip)
         and clip.get("hasAudio", True) is not False
         and float(clip.get("duration") or 0.0) > 0.0
     ]
@@ -185,7 +186,7 @@ def _finite_video_audio_muted(finite: dict) -> bool:
         return False
     has_reference_video = any(
         any(
-            isinstance(clip, dict) and clip.get("file")
+            isinstance(clip, dict) and _clip_carries_sound(clip)
             for clip in _require_timeline_plan(plan)["timeline"].get("videoClips", [])
         )
         for plan in plans
