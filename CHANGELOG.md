@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Thi
 
 ## [Unreleased]
 
+### Removed
+
+- Two-stage sampling. The low-resolution first pass, the latent lift and the short full-resolution refinement doubled every segment's graph and made a long render's cost and failure modes hard to reason about, for a result that sampling at the target size directly already reaches. The planner no longer shows the enable switch, the upscaler dropdown, the refinement-step count or the sharpness tier, and saved timelines that still carry `secondPass*` simply keep those keys as inert data. `MiniMaxH3FiniteLowResPlan` is gone; `MiniMaxH3LatentLift` stays, because it is a standalone node rather than part of the retired loop.
+
 ### Fixed
 
 - A reference video set to the boundary mode silenced the render. That mode pins the first and last frame and nothing else, and the editor already marks such a clip `hasAudio: false` when it builds the guide pieces, but the backend judged audio from the raw clip fields. With the video-audio track switch off, `_finite_video_audio_muted` saw "a reference video exists and the switch is off" and forced a digitally silent 44.1 kHz track; with the switch on, the clip's own soundtrack was locked into the AV latent and, because a boundary clip is usually far shorter than the generation range, padded with silence for the rest of the render. One shared rule (`_clip_carries_sound`) now keeps boundary clips out of every audio path - lock, mute, mix, and the paired `<Audio N>` reference list - so H3 generates the audio itself, while `guide` and `edit` clips keep their existing behaviour.

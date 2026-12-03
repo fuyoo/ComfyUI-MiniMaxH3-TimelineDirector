@@ -198,9 +198,6 @@ def _preset_payload(name: str) -> dict[str, Any]:
     directory, data = _read_preset(name)
     canvas = data["canvas"]
     timeline = _materialize_media(directory, data)
-    # The upscaler filename is machine specific: every install keeps its own
-    # default so an imported preset still resolves to a checkpoint that exists.
-    timeline.pop("secondPassModel", None)
     return {
         "type": "MINIMAX_H3_TIMELINE_PRESET",
         "name": directory.name,

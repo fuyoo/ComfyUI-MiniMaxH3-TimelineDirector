@@ -24,7 +24,7 @@ EXPECTED_NODES = {
     "MiniMaxH3LockedAudioSlice", "MiniMaxH3SilentAudioSlice",
     "MiniMaxH3LockAudioLatent", "MiniMaxH3LockedAudioMaster",
     "MiniMaxH3SilentAudioMaster",
-    "MiniMaxH3FiniteLowResPlan", "MiniMaxH3LatentLift",
+    "MiniMaxH3LatentLift",
 }
 
 

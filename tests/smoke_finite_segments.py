@@ -473,64 +473,6 @@ def main():
     assert final_loop[1].shape[0] == 60 + 2 * (60 - 39)
     assert "Native ComfyUI Loop completed 3" in final_loop[3]
 
-    # Two-stage sampling is a plain low-res pass -> latent lift -> refinement
-    # pass, so the configuration checks must reject impossible schedules before
-    # any checkpoint is touched. A refinement count at or above the schedule's
-    # step count is clamped instead of rejected: the planner cannot see what the
-    # Basic Scheduler emits, and failing the whole run would be worse.
-    MODEL_NAME = "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
-    try:
-        finite._two_stage_settings(8, MODEL_NAME, 0)
-    except ValueError as error:
-        assert "at least 1" in str(error), error
-    else:
-        raise AssertionError("Zero refinement steps accepted")
-
-    for oversized in (8, 9, 40):
-        try:
-            resolved = finite._two_stage_settings(8, MODEL_NAME, oversized)
-        except ValueError as error:
-            # No compatible checkpoint on this machine; the clamp already ran.
-            assert "upscaler" in str(error).lower(), error
-        else:
-            assert resolved["high_steps"] == 7, resolved
-            assert resolved["refine_denoise"] < 1.0, resolved
-
-    # An absent count defaults to 75% denoise: below roughly 0.67 the second pass
-    # leaves the upscaler's brightness flattening uncorrected and the clip
-    # flickers frame to frame.
-    try:
-        default_two_stage = finite._two_stage_settings(8, MODEL_NAME)
-    except ValueError as error:
-        assert "upscaler" in str(error).lower(), error
-    else:
-        assert default_two_stage["high_steps"] == 6, default_two_stage
-        assert abs(default_two_stage["refine_denoise"] - 0.75) < 1e-9, default_two_stage
-
-    for invalid_tier in (0, 7):
-        try:
-            finite._two_stage_settings(8, MODEL_NAME, 4, invalid_tier)
-        except ValueError as error:
-            assert "between 1 and 6" in str(error), error
-        else:
-            raise AssertionError(f"Invalid sharpness tier accepted: {invalid_tier}")
-
-    # The planner payload is copied verbatim into the finite plan, and the
-    # low-resolution helper only rescales the generation canvas.
-    fields = finite._two_stage_fields({
-        "secondPass": True,
-        "secondPassModel": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
-        "secondPassHighSteps": 4, "secondPassTier": 3,
-    })
-    assert fields == {
-        "second_pass": True,
-        "second_pass_model": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
-        "second_pass_high_steps": 4, "second_pass_tier": 3,
-    }
-    assert finite._two_stage_fields({}) == {
-        "second_pass": False, "second_pass_model": "",
-        "second_pass_high_steps": None, "second_pass_tier": None,
-    }
     # The progress table is keyed by the id ComfyUI reports while a node runs.
     # V3 nodes receive it as `cls.hidden.unique_id` on the per-execution class
     # clone, so an `execute(..., unique_id=None)` default stays None under
@@ -545,13 +487,6 @@ def main():
     assert finite.segment_progress.node_id(type("Bare", (), {"hidden": None})) is None
     finite.segment_progress.forget()
 
-    low_plan = finite.MiniMaxH3FiniteLowResPlan.execute(
-        plan={"type": "MINIMAX_H3_TIMELINE_PLAN", "width": 1344, "height": 768,
-              "length": 120, "timeline": {"segmentConfig": {"count": 0, "segments": []}}},
-        scale=0.5,
-    )[0]
-    assert (low_plan["width"], low_plan["height"]) == (672, 384)
-    assert low_plan["length"] == 120
     print("finite planning/sampling smoke test: PASS")
 
 
