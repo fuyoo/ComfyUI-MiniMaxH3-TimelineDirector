@@ -85,6 +85,7 @@ for field,value in [('startFrame',108),('prompt',''),('endFrame',145)]:
 result=finite.MiniMaxH3FiniteSegmentSampler.execute(
     model='model',clip='clip',vae='vae',audio_vae='audio_vae',finite_plan=source,
     sampler='sampler',sigmas=torch.tensor([1.,.5,0.]),seed=7,continue_audio_latent=True,
+    output_mode='frames',
 )
 graph=result.expand
 nodes=list(graph.values())
