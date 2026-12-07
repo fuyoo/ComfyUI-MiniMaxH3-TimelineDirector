@@ -19,26 +19,15 @@
 
 ## 内部执行顺序
 
-`分段选材 → 内部 H3 规划编码 → 上段 Latent 尾部续接 → 时间遮罩 → 同种子采样 → 单段 AV 解码 → 重叠去重 → 暂存到磁盘 → 结尾一次性拼合`
-
-每段解码后立即裁剪并写入 ComfyUI 临时目录（float16），执行图里只保留"本段暂存了多少帧"这样的轻量结果；
-全部段完成后由一个节点一次性拼成预分配批次。因此峰值内存约为"成片 1 份 + 单段 1 份"，而不是随着段数平方增长。
+`分段选材 → 内部 H3 规划编码 → 上段 Latent 尾部续接 → 时间遮罩 → 同种子采样 → AV 解码 → 重叠去重 → 顺序合并`
 
 所有分段使用采样节点上的同一个种子。Drift-Control 自动读取外部 Sigmas，因此适用于用户选择的 4 步、8 步或常规调度。开启音频 Latent 续接时，Soft AV 会在重叠音频尾部渐进释放。
 
 ## 当前边界
 
-- 时间框上限 9999 段；实际可运行数量受显存、内存和 ComfyUI 单次执行能力限制。
+- 时间框最多 64 段；实际可运行数量受显存、内存和 ComfyUI 单次执行能力限制。
 - 不包含磁盘片段缓存、选择性单段重跑或按媒体总时长自动切片。
-- **Output Mode（输出模式）默认 `video`**：每段解码后立刻编码成 mp4 并落盘，最后拼接输出
-  `Final Video`（`VIDEO`），峰值内存与总时长无关，合并阶段不会 OOM。
-  改选 `frames` 才会合并成整批 `IMAGE`（`Merged Frames`），此时成片必须整片驻留内存
-  （`H3_MERGED_FP16=1` 可让它以 float16 驻留，内存减半），超长/高分辨率建议留 `video`。
-  换模式后记得把 `SaveVideo` / 下游节点接到对应输出口：`frames` 模式下 `Final Video` 为 `None`。
-- 两种暂存都放在不会被启动清理的 `user/` 下：`frames` 用
-  `ComfyUI/user/minimax_h3_finite_segments/<运行编号>/`（`H3_SEGMENT_STORE_DIR` 可改盘），
-  `video` 用 `ComfyUI/user/minimax_h3_segment_videos/<运行编号>/`（`H3_SEGMENT_VIDEO_DIR`）。
-  完成后自动删除；异常中断的残留过时清理，也可用 `tools/rescue_segments.py` 直接拼成 mp4。
+- 合并画面在保存前保留于内存；建议先以 2～3 段和较低分辨率验证工作流。
 - “末段 sampled latent”只代表最后一段完整 AV latent，并非整条视频的合并 latent。
 
 提示词格式请参考[循环分段提示词 Agent 规范](MiniMax_H3_循环分段提示词_Agent规范.md)。

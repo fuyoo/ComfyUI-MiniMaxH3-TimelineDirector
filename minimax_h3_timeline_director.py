@@ -1203,10 +1203,10 @@ def _reference_manifest(plan: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _pick_gap_guides(clips: list[dict[str, Any]], selection_start: float, selection_end: float) -> list[tuple[dict[str, Any], float, int, str]]:
+def _pick_gap_guides(clips: list[dict[str, Any]], selection_start: float, selection_end: float, enabled: bool = True) -> list[tuple[dict[str, Any], float, int, str]]:
     """Choose still guides only when the selection is a true empty gap."""
 
-    if not clips:
+    if not enabled or not clips:
         return []
     epsilon = 1.0 / FPS
     ordered = sorted(clips, key=lambda clip: (_float(clip.get("start")), _clip_end(clip)))
@@ -1377,6 +1377,16 @@ def _build_references(
                         path, _source_time(clip, overlap_start) + (decoded_frames + slice_offset) / FPS,
                         slice_count / FPS,
                     )
+                    if guide_audio is not None and guide_audio["waveform"].shape[-1] < 1200:
+                        # 1200 samples at 44.1 kHz is under one 800-sample H3 audio latent frame at
+                        # 32 kHz; the VAE wrapper would crop such a slice to zero length and crash.
+                        log.warning(
+                            "Skipping guide soundtrack for a %d-frame slice at source %.3fs: only %d samples decoded",
+                            slice_count,
+                            _source_time(clip, overlap_start) + (decoded_frames + slice_offset) / FPS,
+                            int(guide_audio["waveform"].shape[-1]),
+                        )
+                        guide_audio = None
                 guides.append({
                     "image": frames[slice_offset:slice_offset + slice_count],
                     "audio": guide_audio,
@@ -1390,7 +1400,8 @@ def _build_references(
 
     # A true gap has no video reference. Its nearest visual context is anchored
     # as target first/last frames with the official Add Guide mechanism.
-    for clip, timeline_second, frame_idx, kind in _pick_gap_guides(clips, selection_start, selection_end):
+    gap_bridging = timeline.get("gapBridging", True) is not False
+    for clip, timeline_second, frame_idx, kind in _pick_gap_guides(clips, selection_start, selection_end, gap_bridging):
         reference_width, reference_height = _reference_size(clip, target_width, target_height)
         frame = _decode_frame(
             _safe_input_path(str(clip["file"])), _source_time(clip, timeline_second),

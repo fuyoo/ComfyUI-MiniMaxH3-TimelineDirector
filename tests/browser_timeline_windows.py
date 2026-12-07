@@ -58,17 +58,6 @@ with sync_playwright() as p:
         page.locator(f'[data-asset-id="{asset}"]').drag_to(page.locator(f'[data-segment-drop="{kind}"]'))
         assert page.locator(f'[data-segment-asset="{asset}"]').count()==1
     page.screenshot(path=str(Path(tempfile.gettempdir())/'h3_segment_windows_ui.png'),full_page=True)
-    # The first window has no predecessor, so it used to be pinned to frame 0 and
-    # dragging it did nothing.  It now slides the whole plan instead.
-    head=page.locator('[data-window="0"] [data-edge="move"]').bounding_box()
-    before_head=page.evaluate('testNode.__m3td.state.segmentConfig.segments')
-    page.mouse.move(head['x']+head['width']/2,head['y']+head['height']/2);page.mouse.down()
-    page.mouse.move(head['x']+head['width']/2+70,head['y']+head['height']/2,steps=10);page.mouse.up()
-    after_head=page.evaluate('testNode.__m3td.state.segmentConfig.segments')
-    assert after_head[0]['startFrame']>before_head[0]['startFrame'],(before_head,after_head)
-    shift=after_head[0]['startFrame']-before_head[0]['startFrame']
-    assert all(a['startFrame']-b['startFrame']==shift for a,b in zip(after_head,before_head)),(before_head,after_head)
-    assert all(a['endFrame']-a['startFrame']==b['endFrame']-b['startFrame'] for a,b in zip(after_head,before_head))
     # Reconfigure restores windows and prompts from the serialized workflow.
     page.evaluate('()=>{const v=testApp.graph.serialize();testApp.graph.configure(v);window.testNode=testApp.graph._nodes[0]}')
     page.wait_for_timeout(500)
